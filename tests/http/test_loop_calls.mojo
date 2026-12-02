@@ -36,7 +36,12 @@ def _backend() raises -> Router:
     r.get("/a", _a)
     r.get("/b", _b)
     r.get("/slow", _slow)
+    r.get("/version", _version)
     return r^
+
+
+def _version(req: Request) raises -> Response:
+    return ok(req.version)
 
 
 def _token(req: Request) raises -> Response:
@@ -363,6 +368,48 @@ def test_call_tls_is_set_on_on_loop() raises:
     assert_equal(trusted, "B")
     assert_true(default.startswith("failed: "), default)
     assert_true("certificate" in default.lower(), default)
+
+
+def test_calls_from_on_loop_speak_http2_when_they_can() raises:
+    var alpn = List[String]()
+    alpn.append("h2")
+    alpn.append("http/1.1")
+    var tls_back = HttpServer.bind_tls(
+        SocketAddr.localhost(0),
+        "tests/certs/server.crt",
+        "tests/certs/server.key",
+        alpn=alpn^,
+    )
+    var https = String(
+        "https://localhost:", Int(tls_back.local_addr().port), "/version"
+    )
+    var tls_pid = fork_server(tls_back^, _backend())
+    var back = HttpServer.bind(SocketAddr.localhost(0))
+    var http = String(
+        "http://127.0.0.1:", Int(back.local_addr().port), "/version"
+    )
+    var back_pid = fork_server(back^, _backend())
+    var r = Router()
+    r.get("/h2", OnLoop(_Fetch(https), tls=TlsConfig(ca_bundle=_CA_CRT)))
+    r.get("/h2c", OnLoop(_Fetch(http), h2c=True))
+    r.get("/h1", OnLoop(_Fetch(http)))
+    var front = HttpServer.bind(SocketAddr.localhost(0))
+    var base = String("http://127.0.0.1:", Int(front.local_addr().port))
+    var front_pid = fork_server(front^, r^)
+    var h2: String
+    var h2c: String
+    var h1: String
+    try:
+        h2 = _get(base + "/h2").text()
+        h2c = _get(base + "/h2c").text()
+        h1 = _get(base + "/h1").text()
+    finally:
+        kill_forked_server(front_pid)
+        kill_forked_server(back_pid)
+        kill_forked_server(tls_pid)
+    assert_equal(h2, "HTTP/2")
+    assert_equal(h2c, "HTTP/2")
+    assert_equal(h1, "HTTP/1.1")
 
 
 def main() raises:

@@ -1,6 +1,8 @@
 """Tests for the docs converters: `python3 -m unittest tools/test_docs_tools.py`."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import api_to_md
 import mdx_to_md
@@ -143,6 +145,14 @@ class ReleaseLinkTest(unittest.TestCase):
     def test_web_links_and_anchors_are_kept(self) -> None:
         self.assertEqual(save_docs.release_link("https://x.dev/", "a.md", "1.0.0"), "https://x.dev/")
         self.assertEqual(save_docs.release_link("#top", "a.md", "1.0.0"), "#top")
+
+
+class SummaryTest(unittest.TestCase):
+    def test_an_adr_date_line_is_not_its_summary(self):
+        with tempfile.TemporaryDirectory() as folder:
+            page = Path(folder) / "0012-x.md"
+            page.write_text("# 0012: X\n\nDate: 2026-12-02\n\n## Context\n\nWhy we chose. More.\n", encoding="utf-8")
+            self.assertEqual(save_docs.first_heading_and_line(page), ("0012: X", "Why we chose."))
 
 
 if __name__ == "__main__":

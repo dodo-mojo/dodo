@@ -48,7 +48,7 @@ dodo aims to be fast, so speed is reviewed like correctness.
 ## 4. Documentation
 
 - Everything is documented in `docs/`. Plain Markdown, one topic per file.
-- **ADRs** (`docs/adr/`) are only for major decisions: architecture, dependencies we build on, public API shape, licensing, and protocol scope. Use [the template](adr/0000-template.md). Small changes and follow-ups go in `TODO.md` or the issue tracker, not in ADRs.
+- **ADRs** (`docs/adr/`) are only for major decisions: architecture, dependencies we build on, public API shape, licensing, and protocol scope. Use [the template](adr/template.md). Small changes and follow-ups go in `docs/todo.md` or the issue tracker, not in ADRs.
 - `CLAUDE.md` is the agent's map of the repo. Update it whenever a decision, layout or command changes. Keep it short: it links to docs and doesn't copy them.
 
 ## 5. Commits and PRs

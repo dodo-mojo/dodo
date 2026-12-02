@@ -26,6 +26,7 @@ They run in one process by default, with no glue services or serialization betwe
 | 1 | Core server: HTTP/1.1, HTTP/2, TLS, WebSocket, reactor | In progress |
 | 2 | App API, CLI, AGENTS.md, `dodo mcp` | In progress |
 | 3 | AI, GPU, streaming | Planned |
+| v1 | Phases 1 to 3 plus model workers, then a performance pass and a release | Planned |
 | 3b | Agent harness kit | Planned |
 | 3c | Computer vision | Planned |
 | 4 | Profiling | Planned |

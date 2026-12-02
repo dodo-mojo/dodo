@@ -151,4 +151,35 @@ The other loops (`serve_cancellable`, the HTTP/1.1-only loop,
 `serve_streaming`) still run the steps through `OnLoop.serve`, with the
 blocking `HttpClient`, one call after another. So does a server whose
 handler never calls. `TestClient` runs the steps the way a server will.
-Calls use HTTP/1.1 for now, also to servers that speak HTTP/2.
+
+## HTTP/2
+
+An `https://` call offers `h2` and `http/1.1` through ALPN, and the
+server picks. On the unified loop, calls to an origin that picked `h2`
+share one connection, each on its own stream:
+
+- While the first call to an origin is still finding out which protocol
+  it gets, the others wait for it, so a burst opens one connection.
+- Calls past the server's `SETTINGS_MAX_CONCURRENT_STREAMS` wait for a
+  stream to free up.
+- A cancelled call resets its stream; the connection and the other
+  calls go on.
+- After a `GOAWAY`, new calls go to a new connection. A call the server
+  refused (`REFUSED_STREAM`, or a stream past the `GOAWAY`) is sent
+  again once, whatever its method. A dropped connection replays a call
+  only when it is safe to repeat and no reply had started.
+- An HTTP/2 connection with no open streams closes after
+  `call_idle_timeout_ms`.
+
+An origin that picked `http/1.1` once is not asked again. To use HTTP/1.1
+only, set `TlsConfig(alpn=["http/1.1"])`.
+
+`http://` calls use HTTP/1.1 unless you opt in to h2c, HTTP/2 from the
+first byte with no upgrade. Only do that for a server you know speaks it:
+
+```mojo
+r.get("/dash", OnLoop(Dash(), h2c=True))
+```
+
+`calls.use_h2c()` does the same from inside a handler, for the calls it
+sends after.

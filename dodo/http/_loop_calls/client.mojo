@@ -1,5 +1,5 @@
-"""``LoopClient``: the outgoing HTTP/1.1 calls of one reactor worker
-(ADR-0006).
+"""``LoopClient``: the outgoing HTTP/1.1 and HTTP/2 calls of one
+reactor worker (ADR-0006).
 
 A parked request hands its round of calls over as a :class:`CallTask`.
 Each call becomes an exchange: find an address (a literal, the DNS
@@ -8,6 +8,14 @@ origin or open one (through a proxy tunnel and TLS when needed), send
 the request, frame the reply, follow redirects and unzip the body. When
 the last call of a round has its reply, the task is ready and the worker
 runs the handler's ``finish``.
+
+HTTP/2: a TLS connection offers ``h2`` through ALPN, and an ``http://``
+call that asked for h2c speaks it from the first byte. While the first
+call to an origin is still finding out which protocol it gets (lookup,
+connect, handshake), other calls to it wait, so a burst shares one
+HTTP/2 connection rather than opening one each.
+An HTTP/2 connection carries each call on a stream of its own, up to
+the server's limit; the rest wait for a stream to end.
 
 Nothing here blocks. The worker's reactor watches the client's sockets;
 events for an fd the server does not own come to :meth:`on_event`, and
@@ -34,7 +42,14 @@ from dodo.http._client.exchange import (
     tunnel_status_ok,
     unzip_body,
 )
-from dodo.http._client.parse import H1ResponseReader
+from dodo.http._client.h2_send import (
+    _build_h2_request_headers,
+    _h2_authority,
+)
+from dodo.http._client.parse import (
+    H1ResponseReader,
+    MAX_BUFFERED_RESPONSE_BYTES,
+)
 from dodo.http._loop_calls.conn import (
     CONNECTING,
     HANDSHAKE,
@@ -46,6 +61,7 @@ from dodo.http._loop_calls.conn import (
     IO_WANT_BOTH,
     IO_WANT_READ,
     IO_WANT_WRITE,
+    MULTIPLEXED,
     READING,
     SENDING,
     TUNNEL_READ,
@@ -71,6 +87,8 @@ from dodo.http.redirect_policy import RedirectPolicy
 from dodo.http.response import Response
 from dodo.http._server.config import ServerConfig
 from dodo.http.url import Url
+from dodo.http2.client import Http2ClientConnection, _h2_response_to_http
+from dodo.http2.state import Http2ErrorCode
 from dodo.net import IpAddr, SocketAddr, _find_dodo_lib
 from dodo.runtime import Reactor
 from dodo.runtime._libc_time import monotonic_now_ms
@@ -129,6 +147,18 @@ struct _HostPool(Copyable):
     """Idle connections, the last released first."""
     var queued: List[Int]
     """Exchanges waiting for a connection, oldest first."""
+    var h2: Int
+    """The HTTP/2 connection new calls share, or 0."""
+    var deciding: Int
+    """The call opening the first connection that may speak HTTP/2, or
+    0. Other calls wait for it to learn the protocol, from before its
+    lookup, so a burst shares one HTTP/2 connection."""
+    var speaks_h1: Bool
+    """A connection here picked HTTP/1.1, so new ones dial at once."""
+
+
+def _new_pool() -> _HostPool:
+    return _HostPool(0, List[Int](), List[Int](), 0, 0, False)
 
 
 @fieldwise_init
@@ -145,6 +175,8 @@ struct _Target(Copyable):
     var dial_host: String
     """The host connected to: the origin, or the proxy."""
     var dial_port: UInt16
+    var h2c: Bool
+    """Speak HTTP/2 from the first byte, over cleartext."""
 
 
 struct _Exchange(Movable):
@@ -161,6 +193,10 @@ struct _Exchange(Movable):
     var target: _Target
     var conn: Int
     """The connection carrying the exchange, or 0."""
+    var stream: Int
+    """The HTTP/2 stream carrying it on ``conn``, or 0 on HTTP/1.1."""
+    var h2c: Bool
+    """An ``http://`` hop speaks HTTP/2 from the first byte."""
     var waits: Int
     var replayed: Bool
     """Sent again once already after a stale connection."""
@@ -174,6 +210,7 @@ struct _Exchange(Movable):
         var hop: RedirectHop,
         tls: TlsConfig,
         timeout_ms: Int,
+        h2c: Bool,
     ):
         self.task = task
         self.slot = slot
@@ -181,8 +218,10 @@ struct _Exchange(Movable):
         self.tls = tls.copy()
         self.timeout_ms = timeout_ms
         self.deadline = 0
-        self.target = _Target("", False, "", "", 0, "", 0)
+        self.target = _Target("", False, "", "", 0, "", 0, False)
         self.conn = 0
+        self.stream = 0
+        self.h2c = h2c
         self.waits = WAIT_NONE
         self.replayed = False
         self.fresh_only = False
@@ -201,7 +240,20 @@ def _tls_fingerprint(tls: TlsConfig) -> String:
     var out = String(tls.verify) + "|" + tls.ca_bundle
     out += "|" + tls.cert_file + "|" + tls.key_file
     out += "|" + String(tls.enable_session_resumption)
+    for i in range(len(tls.alpn)):
+        out += "|" + tls.alpn[i]
     return out^
+
+
+def _offers_h2(tls: TlsConfig) -> Bool:
+    """Whether a TLS connection with ``tls`` offers ``h2``. No ALPN
+    list means the default, which does."""
+    if len(tls.alpn) == 0:
+        return True
+    for i in range(len(tls.alpn)):
+        if tls.alpn[i] == "h2":
+            return True
+    return False
 
 
 def _remove(mut items: List[Int], value: Int):
@@ -243,6 +295,10 @@ struct LoopClient(Movable):
     var proxies: ProxyEnv
     var policy: RedirectPolicy
     var user_agent: String
+    var driving: List[Int]
+    """The connections :meth:`_drive` is stepping, outermost first. A
+    stream opened on one of them is sent by that loop instead of a
+    nested one."""
 
     def __init__(out self, limits: CallLimits):
         self.limits = limits.copy()
@@ -264,6 +320,7 @@ struct LoopClient(Movable):
         self.proxies = ProxyEnv()
         self.policy = RedirectPolicy.follow_all(10)
         self.user_agent = String(DEFAULT_USER_AGENT)
+        self.driving = List[Int]()
 
     # ── What the worker calls ───────────────────────────────────────────────
 
@@ -380,7 +437,9 @@ struct LoopClient(Movable):
         for i in range(count):
             tp[].slots.append(Optional[CallReply]())
             var hop = RedirectHop(calls[i].request, "", True)
-            var ex = _Exchange(task, i, hop^, calls[i].tls, calls[i].timeout_ms)
+            var ex = _Exchange(
+                task, i, hop^, calls[i].tls, calls[i].timeout_ms, calls[i].h2c
+            )
             var addr: Int
             try:
                 addr = Pool[_Exchange].alloc_move(ex^)
@@ -463,13 +522,20 @@ struct LoopClient(Movable):
                 except:
                     pass
         var c = ep[].conn
-        if c != 0:
+        if c != 0 and ep[].stream != 0:
+            var sid = ep[].stream
+            ep[].conn = 0
+            ep[].stream = 0
+            self._h2_cancel(c, sid, reactor)
+        elif c != 0:
             _cn(c)[].exchange = 0
             self._close(c, reactor)
+        var key = ep[].target.key
         var task = ep[].task
         var slot = ep[].slot
         _ = self.exchanges.pop(ex, False)
         Pool[_Exchange].free(ex)
+        self._end_deciding(key, ex, reactor)
         var tp = task_ptr(task)
         tp[].running[slot] = 0
         if tp[].fill(slot, reply^) and not tp[].abandoned:
@@ -513,14 +579,28 @@ struct LoopClient(Movable):
             dial_host = pu.host
             dial_port = pu.port
             key += pu.host.lower() + ":" + String(Int(pu.port))
+        var h2c = False
         if origin_tls:
             key += "|" + _tls_fingerprint(ep.tls) + "|" + sni
+        elif ep.h2c:
+            key += "|h2c"
+            h2c = True
         return _Target(
-            key, origin_tls, sni, tunnel_host, tunnel_port, dial_host, dial_port
+            key,
+            origin_tls,
+            sni,
+            tunnel_host,
+            tunnel_port,
+            dial_host,
+            dial_port,
+            h2c,
         )
 
     def _begin(mut self, ex: Int, mut reactor: Reactor):
-        """Start the current hop of ``ex``: reuse, queue, resolve or dial."""
+        """Start the current hop of ``ex``: a stream on the origin's
+        HTTP/2 connection, an idle HTTP/1.1 one, or a new connection.
+        Or wait: for a stream, for the first TLS connection to say which
+        protocol, or for a connection under the limit."""
         var ep = _ex(ex)
         try:
             ep[].target = self._target(ep[])
@@ -529,24 +609,41 @@ struct LoopClient(Movable):
             return
         var key = ep[].target.key
         if key not in self.pools:
-            self.pools[key] = _HostPool(0, List[Int](), List[Int]())
+            self.pools[key] = _new_pool()
+        var shared = 0
+        var deciding = 0
+        var open = 0
+        try:
+            ref pool = self.pools[key]
+            shared = pool.h2
+            if not pool.speaks_h1:
+                deciding = pool.deciding
+            open = pool.open
+        except:
+            pass
+        if shared != 0:
+            if not self._try_stream(ex, shared, reactor):
+                self._queue(ex, key)
+            return
         if not ep[].fresh_only:
             var idle = self._take_idle(key, reactor)
             if idle != 0:
                 self._attach(ex, idle, reactor)
                 return
-        var open = 0
-        try:
-            open = self.pools[key].open
-        except:
-            pass
+        var first = False
+        if self._may_speak_h2(ep[]):
+            if deciding != 0 and deciding != ex:
+                self._queue(ex, key)
+                return
+            first = True
         if open >= self.limits.conns_per_host:
+            self._queue(ex, key)
+            return
+        if first:
             try:
-                self.pools[key].queued.append(ex)
+                self.pools[key].deciding = ex
             except:
                 pass
-            ep[].waits = WAIT_QUEUE
-            return
         var host = ep[].target.dial_host
         var literal = literal_address(host)
         if literal:
@@ -559,6 +656,44 @@ struct LoopClient(Movable):
             self._dial(ex, order_happy_eyeballs(hit.value()), reactor)
             return
         self._wait_lookup(ex, host, reactor)
+
+    def _may_speak_h2(self, ref ep: _Exchange) -> Bool:
+        """Whether ``ep``'s connection may turn out HTTP/2 and be shared,
+        so calls behind it should wait to learn which."""
+        ref t = ep.target
+        if t.h2c:
+            return True
+        if not t.origin_tls or not _offers_h2(ep.tls):
+            return False
+        try:
+            return not self.pools[t.key].speaks_h1
+        except:
+            return False
+
+    def _end_deciding(mut self, key: String, ex: Int, mut reactor: Reactor):
+        """``ex`` no longer decides for ``key``: the calls waiting on it
+        start again, and the first of them decides next."""
+        var waiting: List[Int]
+        try:
+            ref pool = self.pools[key]
+            if pool.deciding != ex:
+                return
+            pool.deciding = 0
+            waiting = pool.queued.copy()
+            pool.queued.clear()
+        except:
+            return
+        for i in range(len(waiting)):
+            _ex(waiting[i])[].waits = WAIT_NONE
+            self._begin(waiting[i], reactor)
+
+    def _queue(mut self, ex: Int, key: String):
+        """Make ``ex`` wait for a connection or a stream to ``key``."""
+        try:
+            self.pools[key].queued.append(ex)
+        except:
+            pass
+        _ex(ex)[].waits = WAIT_QUEUE
 
     def _take_idle(mut self, key: String, mut reactor: Reactor) -> Int:
         """An idle connection for ``key``, or 0."""
@@ -645,11 +780,7 @@ struct LoopClient(Movable):
         except:
             pass
         if open >= self.limits.conns_per_host:
-            try:
-                self.pools[key].queued.append(ex)
-            except:
-                pass
-            ep[].waits = WAIT_QUEUE
+            self._queue(ex, key)
             return
         var ctx = 0
         if t.origin_tls:
@@ -685,6 +816,8 @@ struct LoopClient(Movable):
         _cn(c)[].exchange = ex
         ep[].conn = c
         ep[].waits = WAIT_NONE
+        if t.h2c:
+            self._make_h2(c, reactor)
         self._connect_next(c, reactor)
 
     def _ctx_for(mut self, tls: TlsConfig) raises -> Int:
@@ -705,8 +838,9 @@ struct LoopClient(Movable):
                 file=stderr,
             )
         var cfg = tls.copy()
-        cfg.alpn = List[String]()
-        cfg.alpn.append("http/1.1")
+        if len(cfg.alpn) == 0:
+            cfg.alpn.append("h2")
+            cfg.alpn.append("http/1.1")
         var ctx = _build_ssl_ctx(self.lib.value(), cfg)
         self.ctxs[fingerprint] = ctx
         return ctx
@@ -780,6 +914,10 @@ struct LoopClient(Movable):
                 self._fail(c, CallError.FAILED, String(e), False, reactor)
                 return
             cp[].phase = HANDSHAKE
+        elif cp[].h2:
+            cp[].phase = MULTIPLEXED
+            if len(cp[].streams) == 0:
+                self._arm_conn_timer(c, self.limits.idle_timeout_ms)
         else:
             self._load_request(c)
         self._drive(c, reactor)
@@ -859,11 +997,17 @@ struct LoopClient(Movable):
             ref pool = self.pools[key]
             _remove(pool.idle, c)
             pool.open -= 1
+            if pool.h2 == c:
+                pool.h2 = 0
         except:
             pass
         var ex = cp[].exchange
         if ex != 0:
             _ex(ex)[].conn = 0
+        for entry in cp[].streams.items():
+            var ep = _ex(entry.value)
+            ep[].conn = 0
+            ep[].stream = 0
         cp[].close_politely()
         _ = self.conns.pop(c, False)
         Pool[CallConn].free(c)
@@ -883,7 +1027,7 @@ struct LoopClient(Movable):
         except:
             return
         if unused:
-            _ = self.pools.pop(key, _HostPool(0, List[Int](), List[Int]()))
+            _ = self.pools.pop(key, _new_pool())
             return
         if next != 0:
             _ex(next)[].waits = WAIT_NONE
@@ -901,6 +1045,9 @@ struct LoopClient(Movable):
         connection when ``c`` was a reused one that went stale, else it
         ends with ``kind``."""
         var cp = _cn(c)
+        if cp[].h2:
+            self._h2_lost(c, kind, message, reactor)
+            return
         var ex = cp[].exchange
         var phase = cp[].phase
         var reused = cp[].reused
@@ -924,15 +1071,26 @@ struct LoopClient(Movable):
 
     def _drive(mut self, c: Int, mut reactor: Reactor):
         """Step ``c`` until it waits for an event or is gone."""
+        self.driving.append(c)
         var going = True
         while going:
             if c not in self.conns:
-                return
+                break
             try:
                 going = self._step(c, reactor)
             except e:
                 self._fail(c, CallError.FAILED, String(e), False, reactor)
-                return
+                break
+        _ = self.driving.pop()
+
+    def _kick(mut self, c: Int, mut reactor: Reactor):
+        """Send what HTTP/2 connection ``c`` queued, unless the loop
+        stepping ``c`` right now will."""
+        if c in self.driving:
+            return
+        if _cn(c)[].phase != MULTIPLEXED:
+            return
+        self._drive(c, reactor)
 
     def _step(mut self, c: Int, mut reactor: Reactor) raises -> Bool:
         """One step of ``c``'s phase. True when it should step again."""
@@ -949,6 +1107,8 @@ struct LoopClient(Movable):
             return self._step_send(c, READING, reactor)
         if phase == READING:
             return self._step_read(c, reactor)
+        if phase == MULTIPLEXED:
+            return self._step_h2(c, reactor)
         return self._step_idle(c, reactor)
 
     def _step_connect(mut self, c: Int, mut reactor: Reactor) raises -> Bool:
@@ -1038,6 +1198,16 @@ struct LoopClient(Movable):
         var rc = _do_ssl_connect_ex(self.lib.value(), ssl, cp[].sni)
         if rc == 0:
             cp[].tls.value().phase = TLS_ESTABLISHED
+            var protocol = String("")
+            try:
+                protocol = cp[].tls.value().read_alpn()
+            except:
+                pass
+            if protocol == "h2":
+                cp[].phase = MULTIPLEXED
+                self._make_h2(c, reactor)
+                return True
+            self._learned_h1(c, reactor)
             self._load_request(c)
             return True
         if rc == SSL_IO_WANT_READ:
@@ -1109,7 +1279,14 @@ struct LoopClient(Movable):
             self._release(c, reactor)
         else:
             self._close(c, reactor)
-        var resp = resp_or.take()
+        self._got_response(ex, resp_or.take(), reactor)
+
+    def _got_response(
+        mut self, ex: Int, var resp: Response, mut reactor: Reactor
+    ):
+        """``ex`` has the reply to its hop, off any connection: follow a
+        redirect or end the exchange."""
+        var ep = _ex(ex)
         var follow: Bool
         try:
             follow = ep[].hop.follow(resp, self.policy)
@@ -1123,6 +1300,334 @@ struct LoopClient(Movable):
             return
         var body = unzip_body(resp^, DEFAULT_MAX_DECOMPRESSED_BYTES)
         self._finish(ex, CallReply(body^), reactor)
+
+    # ── HTTP/2 ──────────────────────────────────────────────────────────────
+
+    def _make_h2(mut self, c: Int, mut reactor: Reactor):
+        """``c`` speaks HTTP/2: its exchange moves onto a stream, and it
+        becomes the connection later calls to its origin share."""
+        var cp = _cn(c)
+        cp[].h2 = Optional[Http2ClientConnection](Http2ClientConnection())
+        var key = cp[].key
+        var ex = cp[].exchange
+        cp[].exchange = 0
+        if ex != 0:
+            _ex(ex)[].conn = 0
+            _ = self._try_stream(ex, c, reactor)
+        var shared = True
+        try:
+            ref pool = self.pools[key]
+            if pool.deciding == ex:
+                pool.deciding = 0
+            if pool.h2 == 0:
+                pool.h2 = c
+            else:
+                shared = False
+        except:
+            pass
+        if not shared:
+            # Another HTTP/2 connection to the origin came first: this one
+            # carries only its own call.
+            cp[].draining = True
+            return
+        self._fill_streams(c, reactor)
+
+    def _learned_h1(mut self, c: Int, mut reactor: Reactor):
+        """TLS on ``c`` picked HTTP/1.1. Calls that waited to learn that
+        now take connections of their own."""
+        var key = _cn(c)[].key
+        try:
+            self.pools[key].speaks_h1 = True
+        except:
+            pass
+        self._end_deciding(key, _cn(c)[].exchange, reactor)
+
+    def _h2_has_room(self, c: Int) -> Bool:
+        """Whether HTTP/2 connection ``c`` takes another stream: no
+        GOAWAY, under the server's stream limit, and stream ids left
+        (RFC 9113 sec 5.1.1 and 5.1.2)."""
+        var cp = _cn(c)
+        if cp[].draining:
+            return False
+        ref h2 = cp[].h2.value()
+        if h2._next_sid >= (1 << 30):
+            return False
+        return len(cp[].streams) < h2.conn.peer_max_concurrent_streams
+
+    def _try_stream(mut self, ex: Int, c: Int, mut reactor: Reactor) -> Bool:
+        """Send ``ex``'s request on a new stream of ``c``. False when
+        ``c`` takes no more streams, and ``ex`` is left as it was."""
+        if not self._h2_has_room(c):
+            return False
+        var cp = _cn(c)
+        var ep = _ex(ex)
+        ep[].waits = WAIT_NONE
+        ref hop = ep[].hop
+        var sid = cp[].h2.value().next_stream_id()
+        try:
+            var u = Url.parse(hop.url)
+            var headers = _build_h2_request_headers(
+                hop.headers, self.user_agent, hop.auth_header
+            )
+            cp[].h2.value().send_request(
+                sid,
+                hop.method,
+                u.scheme,
+                _h2_authority(u),
+                u.request_target(),
+                headers,
+                Span(hop.body),
+            )
+        except e:
+            # The header table may be out of step with the server now.
+            self._stop_new_streams(c, reactor)
+            self._fail_ex(ex, CallError.FAILED, String(e), reactor)
+            return True
+        cp[].streams[sid] = ex
+        ep[].conn = c
+        ep[].stream = sid
+        if cp[].phase == MULTIPLEXED:
+            self._cancel_conn_timer(c)
+            self._kick(c, reactor)
+        return True
+
+    def _fill_streams(mut self, c: Int, mut reactor: Reactor):
+        """Move calls waiting for ``c``'s origin onto streams of ``c``
+        while it has room."""
+        var key = _cn(c)[].key
+        while c in self.conns and self._h2_has_room(c):
+            var next: Int
+            try:
+                ref pool = self.pools[key]
+                if pool.h2 != c or len(pool.queued) == 0:
+                    return
+                next = pool.queued.pop(0)
+            except:
+                return
+            _ = self._try_stream(next, c, reactor)
+
+    def _stop_new_streams(mut self, c: Int, mut reactor: Reactor):
+        """``c`` takes no new streams (a GOAWAY, or a broken header
+        table). Its streams finish; a waiting call opens a new
+        connection."""
+        var cp = _cn(c)
+        if cp[].draining:
+            return
+        cp[].draining = True
+        var key = cp[].key
+        try:
+            ref pool = self.pools[key]
+            if pool.h2 == c:
+                pool.h2 = 0
+        except:
+            pass
+        self._serve_queue(key, reactor)
+
+    def _step_h2(mut self, c: Int, mut reactor: Reactor) raises -> Bool:
+        """Send what HTTP/2 queued, then read and hand out what the bytes
+        finish. The socket is read even with no stream open, for pings,
+        TLS tickets and GOAWAY."""
+        var cp = _cn(c)
+        cp[].queue(cp[].h2.value().drain())
+        if cp[].has_output():
+            if cp[].send_out() == IO_FAILED:
+                self._h2_lost(c, CallError.FAILED, cp[].error, reactor)
+                return False
+        var got = List[UInt8]()
+        var n = cp[].read_some(got)
+        if n > 0:
+            cp[].h2.value().receive(Span(got))
+            self._h2_after_input(c, reactor)
+            return True
+        if n == -IO_WANT_READ or n == -IO_WANT_BOTH:
+            var interest = INTEREST_READ
+            if n == -IO_WANT_BOTH or cp[].has_output():
+                interest = INTEREST_READ | INTEREST_WRITE
+            _ = self._watch(c, interest, reactor)
+            return False
+        var message = String("NetworkError: the server closed the connection")
+        if n == -IO_FAILED:
+            message = cp[].error
+        self._h2_lost(c, CallError.FAILED, message, reactor)
+        return False
+
+    def _h2_after_input(mut self, c: Int, mut reactor: Reactor):
+        """Hand out the replies and resets that the bytes just read
+        finished, and stop new streams after a GOAWAY."""
+        var cp = _cn(c)
+        ref h2 = cp[].h2.value()
+        if h2.conn.goaway_sent:
+            # The server broke the protocol; our GOAWAY says why.
+            cp[].queue(h2.drain())
+            try:
+                _ = cp[].send_out()
+            except:
+                pass
+            self._h2_lost(
+                c,
+                CallError.FAILED,
+                "NetworkError: HTTP/2 protocol error from the server",
+                reactor,
+            )
+            return
+        if h2.goaway_received():
+            self._stop_new_streams(c, reactor)
+        var done = List[Int]()
+        for entry in cp[].streams.items():
+            var sid = entry.key
+            try:
+                if h2.response_ready(sid):
+                    done.append(sid)
+                elif h2.body_bytes(sid) > MAX_BUFFERED_RESPONSE_BYTES:
+                    done.append(sid)
+            except:
+                done.append(sid)
+        for i in range(len(done)):
+            if c not in self.conns:
+                return
+            self._h2_stream_done(c, done[i], reactor)
+        if c in self.conns:
+            self._close_if_drained(c, reactor)
+
+    def _h2_stream_done(mut self, c: Int, sid: Int, mut reactor: Reactor):
+        """Stream ``sid`` of ``c`` ended, was reset or grew too large:
+        free it, then hand its call the reply or the error."""
+        var cp = _cn(c)
+        var ex: Int
+        try:
+            ex = cp[].streams.pop(sid)
+        except:
+            return
+        var ep = _ex(ex)
+        ep[].conn = 0
+        ep[].stream = 0
+        ref h2 = cp[].h2.value()
+        var ready = False
+        var code = Optional[Int]()
+        var resp_or = Optional[Response]()
+        var problem = String("")
+        try:
+            ready = h2.response_ready(sid)
+            if ready:
+                code = h2.stream_error(sid)
+            if ready and not code:
+                resp_or = Optional[Response](
+                    _h2_response_to_http(h2.take_response(sid))
+                )
+        except e:
+            problem = String(e)
+        if ready:
+            h2.discard_stream(sid)
+        else:
+            h2.cancel_stream(sid)
+        self._h2_stream_freed(c, reactor)
+        if resp_or:
+            self._got_response(ex, resp_or.take(), reactor)
+            return
+        if problem.byte_length() > 0:
+            self._fail_ex(ex, CallError.FAILED, problem, reactor)
+            return
+        if not ready:
+            self._fail_ex(
+                ex,
+                CallError.FAILED,
+                "NetworkError: HTTP response larger than the buffered limit",
+                reactor,
+            )
+            return
+        var refused = code.value() == Http2ErrorCode.REFUSED_STREAM().value
+        if refused and not ep[].replayed:
+            # The server did not process it (RFC 9113 sec 8.7).
+            ep[].replayed = True
+            self._begin(ex, reactor)
+            return
+        self._fail_ex(
+            ex,
+            CallError.FAILED,
+            String(
+                "NetworkError: the server reset the HTTP/2 stream (error code ",
+                code.value(),
+                ")",
+            ),
+            reactor,
+        )
+
+    def _h2_stream_freed(mut self, c: Int, mut reactor: Reactor):
+        """A stream of ``c`` ended: a waiting call takes its place, or
+        an idle ``c`` gets its idle timer, or a draining one closes."""
+        var cp = _cn(c)
+        cp[].reused = True
+        if cp[].draining:
+            self._close_if_drained(c, reactor)
+            return
+        self._fill_streams(c, reactor)
+        if c not in self.conns:
+            return
+        if len(cp[].streams) > 0 or cp[].phase != MULTIPLEXED:
+            return
+        self._cancel_conn_timer(c)
+        self._arm_conn_timer(c, self.limits.idle_timeout_ms)
+
+    def _close_if_drained(mut self, c: Int, mut reactor: Reactor):
+        """Close ``c`` once it takes no new streams and has none left."""
+        var cp = _cn(c)
+        if cp[].draining and len(cp[].streams) == 0:
+            self._close(c, reactor)
+
+    def _h2_cancel(mut self, c: Int, sid: Int, mut reactor: Reactor):
+        """Reset stream ``sid`` of ``c``: its call ended first."""
+        var cp = _cn(c)
+        _ = cp[].streams.pop(sid, 0)
+        cp[].h2.value().cancel_stream(sid)
+        self._h2_stream_freed(c, reactor)
+        if c in self.conns:
+            self._kick(c, reactor)
+
+    def _h2_lost(
+        mut self, c: Int, kind: Int, message: String, mut reactor: Reactor
+    ):
+        """HTTP/2 connection ``c`` failed. A call on it is sent again on
+        a fresh connection when the server refused it, or when ``c``
+        carried earlier calls, the call is idempotent and no reply came
+        (the same rule as a stale HTTP/1.1 connection). The rest end
+        with ``kind``."""
+        var cp = _cn(c)
+        var reused = cp[].reused
+        var again = List[Int]()
+        var failed = List[Int]()
+        for entry in cp[].streams.items():
+            var sid = entry.key
+            var ex = entry.value
+            var ep = _ex(ex)
+            ep[].conn = 0
+            ep[].stream = 0
+            var no_reply = True
+            var refused = False
+            try:
+                no_reply = not cp[].h2.value().headers_received(sid)
+                var code = cp[].h2.value().stream_error(sid)
+                if code:
+                    refused = (
+                        code.value() == Http2ErrorCode.REFUSED_STREAM().value
+                    )
+            except:
+                pass
+            var safe = refused
+            if reused and may_replay(ep[].hop.method, False, no_reply):
+                safe = True
+            if safe and not ep[].replayed:
+                ep[].replayed = True
+                ep[].fresh_only = True
+                again.append(ex)
+            else:
+                failed.append(ex)
+        cp[].streams = Dict[Int, Int]()
+        cp[].draining = True
+        self._close(c, reactor)
+        for i in range(len(failed)):
+            self._fail_ex(failed[i], kind, message, reactor)
+        for i in range(len(again)):
+            self._begin(again[i], reactor)
 
     # ── Reactor interest and timers ─────────────────────────────────────────
 
@@ -1197,6 +1702,9 @@ struct LoopClient(Movable):
             self._connect_next(c, reactor)
             return
         if cp[].phase == IDLE:
+            self._close(c, reactor)
+            return
+        if cp[].phase == MULTIPLEXED and len(cp[].streams) == 0:
             self._close(c, reactor)
 
     def _deadline(mut self, ex: Int, mut reactor: Reactor):

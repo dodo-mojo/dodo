@@ -693,7 +693,7 @@ def dodo_index(api_pages: List[api_to_md.Page]) -> str:
         lines += [f"## {title}", ""]
         for path in chosen:
             heading, summary = first_heading_and_line(path)
-            if path.name == "0000-template.md":
+            if path.name == "template.md":
                 heading = "ADR template"
             lines.append(index_line(heading, path.relative_to(DODO_DOCS).as_posix(), summary))
         lines.append("")
@@ -717,6 +717,8 @@ def first_heading_and_line(path: Path) -> Tuple[str, str]:
                 heading = block.splitlines()[0][2:].strip()
                 continue
             if block == "" or block.startswith(("#", "|", "-", "*", ">", "<")):
+                continue
+            if block.startswith("Date:"):
                 continue
             if summary == "":
                 sentence = " ".join(block.split())

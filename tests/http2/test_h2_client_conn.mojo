@@ -26,7 +26,8 @@ Test inventory:
   reassembles them.
 - :func:`test_rst_stream_surfaced` -- a RST_STREAM frame from the
   server marks the stream as ended and the error code is
-  retrievable via :meth:`Http2ClientConnection.stream_error`.
+  retrievable via :meth:`Http2ClientConnection.stream_error` until
+  the stream is discarded.
 - :func:`test_goaway_received_flag` -- a GOAWAY from the server
   flips :attr:`Http2ClientConnection.goaway_received`.
 - :func:`test_push_promise_is_a_connection_error` -- if the
@@ -488,6 +489,10 @@ def test_rst_stream_surfaced() raises:
     var maybe = client.stream_error(sid)
     assert_true(Bool(maybe))
     assert_equal(maybe.value(), 0x7)
+
+    # Discarding the stream forgets its error too.
+    client.discard_stream(sid)
+    assert_false(Bool(client.stream_error(sid)))
 
 
 def test_goaway_received_flag() raises:

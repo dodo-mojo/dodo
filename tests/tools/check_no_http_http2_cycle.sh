@@ -29,6 +29,8 @@ BRIDGES=(
     "dodo/http/client.mojo"
     "dodo/http/_client/h2_send.mojo"
     "dodo/http/_client/h2_download.mojo"
+    "dodo/http/_loop_calls/client.mojo"
+    "dodo/http/_loop_calls/conn.mojo"
 )
 
 violations=0

@@ -22,7 +22,7 @@ Pieces in place:
 
 No server loop parses into ``RequestView`` yet. The performance pass
 decides whether the unified loop adopts it or it is deleted (see
-``TODO.md``).
+``docs/todo.md``).
 
 Example:
 

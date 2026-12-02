@@ -75,7 +75,7 @@ dodo aims to be fast, so speed is reviewed like correctness. A PR that touches t
 
 ### Big decisions
 
-Architecture, public API shape, new dependencies, licensing and protocol scope are decided in an ADR. Copy [docs/adr/0000-template.md](docs/adr/0000-template.md), open it as a PR, and wait for it to be accepted before building on it. Smaller follow-ups go in an issue or `TODO.md`.
+Architecture, public API shape, new dependencies, licensing and protocol scope are decided in an ADR. Copy [docs/adr/template.md](docs/adr/template.md), open it as a PR, and wait for it to be accepted before building on it. Smaller follow-ups go in an issue or `docs/todo.md`.
 
 ## Using AI tools
 

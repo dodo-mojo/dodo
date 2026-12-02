@@ -35,7 +35,7 @@ Every server above runs in Docker for the tests (`tests/live/db/compose.yaml`). 
 ## Consequences
 
 - No new native dependency except `libsqlite`, and every driver works the same on Linux and macOS.
-- dodo owns six protocol implementations. Each has unit tests with no server (`tests/db/`) and a suite against the real server in Docker (`tests/live/db/`); fuzzers are still to come (`TODO.md`).
+- dodo owns six protocol implementations. Each has unit tests with no server (`tests/db/`) and a suite against the real server in Docker (`tests/live/db/`); fuzzers are still to come (`docs/todo.md`).
 - The Docker suite runs as its own task (`pixi run tests-db`), not in `pixi run tests`, so the main suite still runs without Docker. SQLite needs no server, so its tests are in the main suite. A CI job that starts the databases is still to come.
 - Dates and times come back as text (`2026-11-02 10:30:00`), in UTC for ClickHouse. A typed date API can come later without changing the wire code.
 - A request waiting on the database holds an offload thread until ADR-0006 moves database calls onto the event loop. Size `offload_threads` for the number of queries in flight.

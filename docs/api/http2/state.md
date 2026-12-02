@@ -274,6 +274,7 @@ Fields:
 - `hpack_encoder` (`HpackEncoder`)
 - `max_frame_size` (`Int`)
 - `max_concurrent_streams` (`Int`)
+- `peer_max_concurrent_streams` (`Int`): The peer's SETTINGS_MAX_CONCURRENT_STREAMS: how many streams we may open at once (RFC 9113 sec 5.1.2). 100 until its SETTINGS say.
 - `max_request_body_size` (`Int`): Maximum buffered request bytes per stream; defaults to 10 MiB.
 - `initial_window_size` (`Int`): Our SETTINGS_INITIAL_WINDOW_SIZE: the receive window each new stream starts with, and what we advertise.
 - `peer_initial_window_size` (`Int`): The peer's SETTINGS_INITIAL_WINDOW_SIZE: the *send* window each new stream starts with. One field used to serve both, so the peer's value overwrote ours (and vice versa), and the two ends disagreed about every stream's window.
@@ -297,8 +298,8 @@ Fields:
 - `header_block_end_stream` (`Bool`): END_STREAM seen on the HEADERS that opened ``header_block``.
 - `buffered_request_bytes` (`Int`): Request body bytes buffered on streams whose request has not been taken yet (server side).
 - `withheld_conn_credit` (`Int`): Connection-level WINDOW_UPDATE credit held back while ``buffered_request_bytes`` is over the cap.
-- `reset_by_us` (`List[Int]`): Streams we sent RST_STREAM on, most recent last, bounded. DATA the peer had in flight for them is dropped quietly, so it does not become a connection-level STREAM_CLOSED that tears down every other stream.
-- `header_block_refuse` (`Int`): Non-zero: the open block belongs to a stream being refused, with this RST_STREAM error code. The block is still decoded when it completes -- RFC 9113 sec 4.3: every header block updates the connection-wide HPACK context, refused or not.
+- `reset_by_us` (`List[Int]`): Streams we sent RST_STREAM on, most recent last, bounded. DATA (and, on a client, the reply HEADERS) the peer had in flight for them is dropped quietly, so it does not become a connection-level STREAM_CLOSED that tears down every other stream.
+- `header_block_refuse` (`Int`): Non-zero: the open block belongs to a stream being refused, with this RST_STREAM error code, or ``_DROP_QUIETLY``. The block is still decoded when it completes -- RFC 9113 sec 4.3: every header block updates the connection-wide HPACK context, refused or not.
 - `header_block_continuations` (`Int`): CONTINUATION frames seen on the open block (flood guard). Kept on the connection: at most one block is open (sec 6.10), and a refused stream has no entry in ``streams`` to count on.
 - `reset_streams` (`List[Int]`): Stream ids that received an inbound RST_STREAM since the last :meth:`take_reset_streams` call (RFC 9113 §6.4). Drained by :class:`dodo.http._h2_conn_handle.Http2ConnHandle` before each handler-dispatch round so per-stream :class:`CancelCell` plumbing can flip the right cell. The driver also tracks the transition via :class:`StreamState.CLOSED`; the explicit list exists so the reactor can react in O(1) per RST_STREAM rather than scanning every open stream.
 
