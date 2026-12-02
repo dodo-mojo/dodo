@@ -73,3 +73,19 @@ struct SharedCancelHandler[CH: CancelHandler](CancelHandler, Copyable):
 
     def blocking(self, req: Request) raises -> Bool:
         return self.inner[].blocking(req)
+
+    def may_call(self) -> Bool:
+        return self.inner[].may_call()
+
+    def calling(self, req: Request) raises -> Bool:
+        return self.inner[].calling(req)
+
+    def start(
+        self, req: Request, mut calls: Calls
+    ) raises -> Optional[Response]:
+        return self.inner[].start(req, calls)
+
+    def finish(
+        self, req: Request, mut calls: Calls
+    ) raises -> Optional[Response]:
+        return self.inner[].finish(req, calls)

@@ -1066,7 +1066,7 @@ struct ConnHandle(Movable):
     # ── Outgoing calls on the loop (ADR-0006) ────────────────────────────────
 
     def _start_calls[
-        H: Handler
+        H: AnyType
     ](
         mut self,
         ref handler: H,
@@ -1102,7 +1102,7 @@ struct ConnHandle(Movable):
         return self._transition_to_writing()
 
     def calls_back[
-        H: Handler
+        H: AnyType
     ](mut self, ref handler: H, task: Int) raises -> Optional[StepResult]:
         """The replies of ``task``'s round are in: run ``finish``. More
         calls park the connection again; an answer is queued. ``None``
@@ -1511,6 +1511,8 @@ struct ConnHandle(Movable):
         var final_close = self._apply_keepalive_policy(config, close_after)
         if self.offload_port != 0 and _wants_offload_cancel(handler, req):
             return self._offload(req^, final_close, config)
+        if self.call_client != 0 and wants_calls(handler, req):
+            return self._start_calls(handler, req^, final_close, config)
         var expose_errors = req.expose_errors
         var request_id = req.headers.get("x-request-id")
         var resp: Response

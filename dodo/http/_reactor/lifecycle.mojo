@@ -290,8 +290,8 @@ def _accept_loop_fd(
     mut timers: Dict[Int, UInt64],
     idle_timeout_ms: Int,
     max_connections: Int = 0,
-    bal: Balancer = Balancer(),
     offload_port: Int = 0,
+    call_client: Int = 0,
 ):
     """Accept every available connection on a *borrowed* listener fd.
 
@@ -306,11 +306,9 @@ def _accept_loop_fd(
     per-worker live table: surplus connections wait in the kernel
     backlog.
 
-    When ``bal`` is enabled and this worker holds clearly more
-    connections than the least-loaded peer, the new stream goes to that
-    peer instead (see ``dodo.runtime._balance``); otherwise it stays
-    here, as before. ``offload_port`` is the worker's offload pool
-    port, or 0.
+    ``offload_port`` is the worker's offload pool port and
+    ``call_client`` its client for outgoing calls, each 0 when the
+    handler has no use for it.
     """
     while True:
         if max_connections > 0 and len(conns) >= max_connections:
@@ -326,13 +324,6 @@ def _accept_loop_fd(
             stream._socket.set_nonblocking(True)
         except:
             pass
-        if bal.enabled():
-            var target = bal.pick(len(conns))
-            if target >= 0:
-                var back = _hand_off_stream(stream^, target, bal)
-                if not back:
-                    continue
-                stream = back.take()
         var client_fd = Int(stream._socket.fd)
         var addr: Int
         try:
@@ -340,6 +331,7 @@ def _accept_loop_fd(
         except:
             continue
         _conn_ptr_from_int(addr)[].offload_port = offload_port
+        _conn_ptr_from_int(addr)[].call_client = call_client
         conns[client_fd] = addr
         try:
             reactor.register(c_int(client_fd), UInt64(client_fd), INTEREST_READ)
@@ -351,7 +343,6 @@ def _accept_loop_fd(
                 pass
             continue
         _arm_accept_timer(client_fd, wheel, timers, idle_timeout_ms)
-        bal.publish(len(conns))
 
 
 def _hand_off_stream(
@@ -375,46 +366,6 @@ def _hand_off_stream(
     var back = cell.unsafe_take_pointee()
     cell.unsafe_free()
     return Optional[TcpStream](back^)
-
-
-def _adopt_handed_off_h1(
-    bal: Balancer,
-    mut reactor: Reactor,
-    mut conns: Dict[Int, Int],
-    mut wheel: TimerWheel,
-    mut timers: Dict[Int, UInt64],
-    idle_timeout_ms: Int,
-    max_connections: Int,
-):
-    """Register every stream peers left in this worker's inbox as an
-    HTTP/1.1 ``ConnHandle`` (the plain and static loops)."""
-    while True:
-        var addr = bal.pop()
-        if addr == 0:
-            break
-        var cell = Pool[TcpStream].get_ptr(addr)
-        var stream = cell.unsafe_take_pointee()
-        cell.unsafe_free()
-        if max_connections > 0 and len(conns) >= max_connections:
-            continue
-        var client_fd = Int(stream._socket.fd)
-        var conn: Int
-        try:
-            conn = _conn_alloc_addr(stream^)
-        except:
-            continue
-        conns[client_fd] = conn
-        try:
-            reactor.register(c_int(client_fd), UInt64(client_fd), INTEREST_READ)
-        except:
-            _conn_free_addr(conn)
-            try:
-                _ = conns.pop(client_fd)
-            except:
-                pass
-            continue
-        _arm_accept_timer(client_fd, wheel, timers, idle_timeout_ms)
-    bal.publish(len(conns))
 
 
 struct ListenerGate(Movable):

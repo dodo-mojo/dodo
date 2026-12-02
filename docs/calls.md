@@ -131,8 +131,8 @@ r.get("/dash", OnLoop(Dash(), tls=TlsConfig(ca_bundle="internal-ca.pem")))
 
 ## Where the calls run
 
-On the unified loop (`serve`, `App.run`), each worker has its own client
-for calls. The request parks (the HTTP/1.1 connection, or one HTTP/2
+On the unified loop (`serve`, `App.run`), the HTTP/1.1-only loop and
+`serve_cancellable`, each worker has its own client for calls. The request parks (the HTTP/1.1 connection, or one HTTP/2
 stream) while its calls run, and the worker serves other requests:
 
 - Connects never block. A host name is looked up on the offload pool;
@@ -147,8 +147,13 @@ stream) while its calls run, and the worker serves other requests:
 - A graceful stop still answers a parked request, then closes its
   connection.
 
-The other loops (`serve_cancellable`, the HTTP/1.1-only loop,
-`serve_streaming`) still run the steps through `OnLoop.serve`, with the
+A `CancelHandler` has the same steps. `WithCancel` passes them on to the
+handler it wraps; one written as a `CancelHandler` sets `may_call`,
+`calling`, `start` and `finish` itself. The steps take no `Cancel`: a
+request that is cancelled has its calls cancelled, and `finish` never
+runs.
+
+`serve_streaming` still runs the steps through `OnLoop.serve`, with the
 blocking `HttpClient`, one call after another. So does a server whose
 handler never calls. `TestClient` runs the steps the way a server will.
 

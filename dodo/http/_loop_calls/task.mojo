@@ -10,7 +10,7 @@ from std.collections import List, Optional
 
 from dodo.errors import log_handler_error, map_handler_error
 from dodo.http.calls import CallReply, Calls, no_response_and_no_calls
-from dodo.http.handler import Handler
+from dodo.http.handler import CancelHandler, Handler
 from dodo.http.request import Request
 from dodo.http.response import Response
 from dodo.runtime.pool import Pool
@@ -116,24 +116,72 @@ struct StepAnswer(Movable):
         return self.err_status == 0
 
 
-def wants_calls[H: Handler](ref handler: H, req: Request) -> Bool:
+def handler_may_call[H: AnyType](ref handler: H) -> Bool:
+    """``handler.may_call()``, for a ``Handler`` or a ``CancelHandler``."""
+    comptime if conforms_to(H, CancelHandler):
+        return handler.may_call()
+    else:
+        comptime assert conforms_to(
+            H, Handler
+        ), "calls need a Handler or a CancelHandler"
+        return handler.may_call()
+
+
+def _calling[H: AnyType](ref handler: H, req: Request) raises -> Bool:
+    """``handler.calling(req)``, for either kind of handler."""
+    comptime if conforms_to(H, CancelHandler):
+        return handler.calling(req)
+    else:
+        comptime assert conforms_to(
+            H, Handler
+        ), "calls need a Handler or a CancelHandler"
+        return handler.calling(req)
+
+
+def _start[
+    H: AnyType
+](ref handler: H, req: Request, mut calls: Calls) raises -> Optional[Response]:
+    """``handler.start(req, calls)``, for either kind of handler."""
+    comptime if conforms_to(H, CancelHandler):
+        return handler.start(req, calls)
+    else:
+        comptime assert conforms_to(
+            H, Handler
+        ), "calls need a Handler or a CancelHandler"
+        return handler.start(req, calls)
+
+
+def _finish[
+    H: AnyType
+](ref handler: H, req: Request, mut calls: Calls) raises -> Optional[Response]:
+    """``handler.finish(req, calls)``, for either kind of handler."""
+    comptime if conforms_to(H, CancelHandler):
+        return handler.finish(req, calls)
+    else:
+        comptime assert conforms_to(
+            H, Handler
+        ), "calls need a Handler or a CancelHandler"
+        return handler.finish(req, calls)
+
+
+def wants_calls[H: AnyType](ref handler: H, req: Request) -> Bool:
     """Whether ``handler`` serves ``req`` in steps. A ``calling`` that
     raises keeps the request on ``serve``."""
-    if not handler.may_call():
+    if not handler_may_call(handler):
         return False
     try:
-        return handler.calling(req)
+        return _calling(handler, req)
     except:
         return False
 
 
 def first_step[
-    H: Handler
+    H: AnyType
 ](ref handler: H, req: Request, mut calls: Calls) -> StepAnswer:
     """Run ``handler.start``. A raise, or no answer and no calls, becomes
     the error status the inline path would send."""
     try:
-        var answer = handler.start(req, calls)
+        var answer = _start(handler, req, calls)
         if answer:
             return StepAnswer(answer.take())
         if calls.waiting() == 0:
@@ -143,12 +191,12 @@ def first_step[
         return _failed(req, String(e))
 
 
-def next_step[H: Handler](ref handler: H, mut task: CallTask) -> StepAnswer:
+def next_step[H: AnyType](ref handler: H, mut task: CallTask) -> StepAnswer:
     """Hand the round's replies over and run ``handler.finish``. A raise,
     too many rounds, or no answer and no calls becomes an error status."""
     try:
         task.end_round()
-        var answer = handler.finish(task.req, task.calls)
+        var answer = _finish(handler, task.req, task.calls)
         if answer:
             return StepAnswer(answer.take())
         if task.calls.waiting() == 0:

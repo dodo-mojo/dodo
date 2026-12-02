@@ -87,10 +87,16 @@ from ._reactor.lifecycle import (
     _accept_errno_is_retry,
     _arm_accept_timer,
     _accept_loop_fd,
-    _adopt_handed_off_h1,
     ListenerGate,
 )
 from dodo.runtime._libc_time import monotonic_now_ms
+from ._loop_calls.client import (
+    call_limits,
+    loop_client,
+    loop_client_free,
+    loop_client_new,
+)
+from ._loop_calls.task import handler_may_call, task_free, task_ptr
 
 
 def _serve_readable[
@@ -205,6 +211,84 @@ def _conn_event[
         _cleanup_conn(fd, conns, timers, reactor, wheel)
 
 
+def _deliver_calls[
+    H: AnyType
+](
+    call_client: Int,
+    ref handler: H,
+    config: ServerConfig,
+    mut conns: Dict[Int, Int],
+    mut reactor: Reactor,
+    mut wheel: TimerWheel,
+    mut timers: Dict[Int, UInt64],
+):
+    """Run the worker's client, and hand each request whose round of
+    calls is back to its connection, until no round finishes
+    (ADR-0006)."""
+    var client = loop_client(call_client)
+    while True:
+        client[].run(reactor)
+        var tasks = client[].take_ready()
+        if len(tasks) == 0:
+            return
+        for i in range(len(tasks)):
+            _deliver_call_task(
+                tasks[i], handler, config, conns, reactor, wheel, timers
+            )
+
+
+def _deliver_call_task[
+    H: AnyType
+](
+    task: Int,
+    ref handler: H,
+    config: ServerConfig,
+    mut conns: Dict[Int, Int],
+    mut reactor: Reactor,
+    mut wheel: TimerWheel,
+    mut timers: Dict[Int, UInt64],
+):
+    """Run ``finish`` for ``task`` on its connection, then send what it
+    answered. A task no connection waits for any more (the fd now
+    belongs to another one) is freed."""
+    var fd = task_ptr(task)[].fd
+    var addr = conns.get(fd)
+    if not addr:
+        task_free(task)
+        return
+    var ch = _conn_ptr_from_int(addr.value())
+    if ch[].call_task != task:
+        task_free(task)
+        return
+    var queued = False
+    var finished = False
+    try:
+        var step = ch[].calls_back(handler, task)
+        if step:
+            _apply_step(fd, step.value(), reactor, wheel, timers, ch)
+            queued = True
+    except:
+        finished = True
+    if finished:
+        _cleanup_conn(fd, conns, timers, reactor, wheel)
+        return
+    if queued:
+        # Send now rather than wait a poll for the writable edge.
+        _conn_event(
+            fd, False, True, handler, config, conns, reactor, wheel, timers
+        )
+
+
+def _poll_wait_ms(wheel: TimerWheel, cap_ms: Int, call_client: Int) -> Int:
+    """How long one poll may wait: until the next timer, the cap, or
+    the client's next call deadline, whichever comes first."""
+    var wait_ms = _poll_timeout_ms(wheel, cap_ms)
+    if call_client == 0:
+        return wait_ms
+    var calls_ms = loop_client(call_client)[].next_timeout_ms(cap_ms)
+    return min(wait_ms, calls_ms)
+
+
 def _run_h1_loop[
     H: AnyType, is_shared: Bool
 ](
@@ -264,6 +348,11 @@ def _run_h1_loop[
     var exit_status = WORKER_STATUS_CLEAN
     var stopping_addr = Int(Pointer[Bool, _](to=stopping))
     var offload_port = _open_offload_port(handler, reactor.wake_fd(), config)
+    # A handler that makes outgoing calls gets a client of its own on
+    # this loop (ADR-0006).
+    var call_client = 0
+    if handler_may_call(handler):
+        call_client = loop_client_new(call_limits(config))
     # Set once the stop flag is seen: the loop then stops accepting and
     # finishes what its connections sent (``_reactor/drain.mojo``).
     var draining = False
@@ -281,7 +370,9 @@ def _run_h1_loop[
         store_worker_stat(stats_addr, WORKER_STAT_INFLIGHT, len(conns))
         events.clear()
         try:
-            _ = reactor.poll(_poll_timeout_ms(wheel, poll_cap_ms), events)
+            _ = reactor.poll(
+                _poll_wait_ms(wheel, poll_cap_ms, call_client), events
+            )
         except:
             exit_status = WORKER_STATUS_CRASHED
             break
@@ -306,10 +397,19 @@ def _run_h1_loop[
                         config.idle_timeout_ms,
                         config.max_connections,
                         offload_port=offload_port,
+                        call_client=call_client,
+                    )
+                continue
+            var fd = Int(evt.token)
+            if fd not in conns:
+                # One of the client's own sockets, for an outgoing call.
+                if call_client != 0 and loop_client(call_client)[].owns(fd):
+                    loop_client(call_client)[].on_event(
+                        fd, evt.is_readable(), evt.is_writable(), reactor
                     )
                 continue
             _conn_event(
-                Int(evt.token),
+                fd,
                 evt.is_readable(),
                 evt.is_writable(),
                 handler,
@@ -338,15 +438,19 @@ def _run_h1_loop[
                     timers,
                 )
 
+        if call_client != 0:
+            _deliver_calls(
+                call_client, handler, config, conns, reactor, wheel, timers
+            )
+
         # Deadlines that passed while this poll's events were pending are
         # enforced only now: a connection that had a request waiting was
         # served above and re-armed its timer, so it is spared.
         var expired = _expired_idle_conns(fired_fds, fired_ids, conns, timers)
+        var parks = offload_port != 0 or call_client != 0
         for i in range(len(expired)):
             var fd = expired[i]
-            if offload_port != 0 and offload_timeout_h1(
-                fd, conns, reactor, wheel, timers
-            ):
+            if parks and offload_timeout_h1(fd, conns, reactor, wheel, timers):
                 _conn_event(
                     fd,
                     False,
@@ -381,6 +485,9 @@ def _run_h1_loop[
         ch_ptr[].offload_abandon(CancelReason.SHUTDOWN)
         _cleanup_conn(leftover[i], conns, timers, reactor, wheel)
     close_offload_port(offload_port)
+    if call_client != 0:
+        loop_client(call_client)[].close(reactor)
+        loop_client_free(call_client)
 
 
 def run_reactor_loop_shared[
