@@ -22,7 +22,7 @@ from dodo.runtime import (
     Pool,
 )
 from dodo.runtime._balance import Balancer
-from dodo.tcp import TcpStream, TcpListener, accept_fd
+from dodo.tcp import TcpStream, accept_fd
 
 from dodo.http.cancel import CancelReason
 
@@ -282,64 +282,6 @@ def _arm_accept_timer(
         pass
 
 
-def _accept_loop(
-    mut listener: TcpListener,
-    mut reactor: Reactor,
-    mut conns: Dict[Int, Int],
-    mut wheel: TimerWheel,
-    mut timers: Dict[Int, UInt64],
-    idle_timeout_ms: Int,
-    max_connections: Int = 0,
-    offload_port: Int = 0,
-):
-    """Accept every connection available on ``listener`` (until EAGAIN).
-
-    Each accepted socket is switched to non-blocking mode, heap-allocated
-    into a ``ConnHandle``, and registered with the reactor using the
-    client fd as the token.
-
-    ``max_connections`` (0 = unlimited) caps the per-worker live table:
-    at the cap the drainer stops accepting so surplus connections stay
-    in the kernel backlog (backpressure) instead of growing the table
-    without bound. On an accept error the errno decides the action --
-    ECONNABORTED skips one and keeps draining; everything else
-    (EAGAIN drained / EMFILE-ENFILE exhausted) stops this pass.
-    ``offload_port`` is the worker's offload pool port, or 0.
-    """
-    while True:
-        if max_connections > 0 and len(conns) >= max_connections:
-            break
-        var stream: TcpStream
-        try:
-            stream = listener.accept()
-        except:
-            if _accept_errno_is_retry(Int(get_errno().value)):
-                continue
-            break
-        try:
-            stream._socket.set_nonblocking(True)
-        except:
-            pass
-        var client_fd = Int(stream._socket.fd)
-        var addr: Int
-        try:
-            addr = _conn_alloc_addr(stream^)
-        except:
-            continue
-        _conn_ptr_from_int(addr)[].offload_port = offload_port
-        conns[client_fd] = addr
-        try:
-            reactor.register(c_int(client_fd), UInt64(client_fd), INTEREST_READ)
-        except:
-            _conn_free_addr(addr)
-            try:
-                _ = conns.pop(client_fd)
-            except:
-                pass
-            continue
-        _arm_accept_timer(client_fd, wheel, timers, idle_timeout_ms)
-
-
 def _accept_loop_fd(
     listener_fd: Int,
     mut reactor: Reactor,
@@ -353,17 +295,16 @@ def _accept_loop_fd(
 ):
     """Accept every available connection on a *borrowed* listener fd.
 
-    Mirrors ``_accept_loop`` but takes the listener as a raw integer
-    fd instead of a ``TcpListener`` so the multi-worker scheduler
-    can share a single listener across workers without giving any
-    one worker ownership of the underlying ``TcpListener``. The
-    listener fd is owned by the ``Scheduler`` and stays open for the
-    lifetime of the multi-worker run.
+    Each accepted socket is switched to non-blocking mode, put in a
+    heap-allocated ``ConnHandle`` and registered with the reactor, with
+    the client fd as its token. The listener fd is borrowed: the
+    ``Scheduler`` or the server owns it and closes it.
 
     Stops on ``EAGAIN`` / ``EWOULDBLOCK`` (backlog drained) or on
     ``EMFILE`` / ``ENFILE`` (fd table exhausted); skips + keeps draining
     on ``ECONNABORTED``. ``max_connections`` (0 = unlimited) caps the
-    per-worker live table exactly as in ``_accept_loop``.
+    per-worker live table: surplus connections wait in the kernel
+    backlog.
 
     When ``bal`` is enabled and this worker holds clearly more
     connections than the least-loaded peer, the new stream goes to that
