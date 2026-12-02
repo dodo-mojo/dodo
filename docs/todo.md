@@ -1,4 +1,21 @@
-# TODO
+# Todo
+
+## v1 build order (decided 2026-12-02)
+
+v1 is REST + AI (`docs/design.md` §9 and §11). In this order:
+
+- [ ] HTTP/2 outgoing calls (ADR-0006, step 3 of 4): a TLS origin that picks `h2` through ALPN carries many calls on one connection. Work in progress on branch `feat/h2-calls` (in `git stash`).
+- [ ] Outgoing calls on the other server loops (ADR-0006, step 4 of 4): `serve_cancellable`, the H1-only multi-worker loop, streaming, and the steps for `CancelHandler`/`WithCancel`/`WithRaises`.
+- [ ] PostgreSQL `LISTEN/NOTIFY` and `COPY` (ADR-0011): `PgListener` with `listen`, `wait` and reconnecting by itself, `db.notify`, `copy_in`/`copy_out` and their streaming forms, text and CSV formats.
+- [ ] Spike: add MAX to the pixi env and check what MAX 26.7 lets Mojo do to load and run a model, on macOS arm64 and the RTX 5070 (ADR-0012).
+- [ ] `dodo.ai`: load a model once, a batching queue shared by the workers, CPU fallback or a clear 503 (design §5).
+- [ ] `dodo.gpu`: a `DeviceContext` per worker, pooled device buffers, completion polled from the loop.
+- [ ] Token streaming over SSE and WebSockets, where a slow client never blocks the GPU.
+- [ ] Model workers (ADR-0005): supervised child processes for models and kernels, shared-memory handoff, per-worker CPU/RAM/GPU limits as ratios or amounts of the box (container or machine), restarts, `/healthz` and `/readyz`.
+- [ ] Phase 3 example: an LLM chat endpoint and a custom-kernel endpoint in one file, benchmarked against FastAPI + vLLM.
+- [ ] Build and test the package on Linux x86-64 (WSL), next to macOS arm64 and Linux aarch64.
+- [ ] Performance pass over all of v1, since no benchmark has run yet: set up a bare-metal Linux benchmark box (cloud VM is fine); profile the HTTP/1.1 hot path (allocations, copies, syscalls per request); rewrite or remove what's slow; benchmark against other Mojo frameworks and the fastest Rust/Go servers.
+- [ ] Release v1 (the release steps are under "After v1").
 
 ## You (needs your account, payment or judgment)
 
@@ -12,19 +29,13 @@
 - [ ] **Trademark search** for "dodo" in software (class 9/42) in your country, before 1.0.
 - [ ] **Docker Desktop WSL integration** (optional): turn it on for Ubuntu-24.04 so `pixi run tests-db` can start the test databases from WSL. Until then, start them from Windows (`docker compose -f tests/live/db/compose.yaml up -d --wait`) and run with `DODO_DB_NO_COMPOSE=1`.
 
-## High priority (do these first, decided 2026-11-19)
+## Production-grade REST gaps (decided 2026-11-19)
 
-Gaps between today and a production-grade REST API:
-
-- [ ] Performance pass, since no benchmark has run yet: set up a bare-metal Linux benchmark box (cloud VM is fine); profile the HTTP/1.1 hot path (allocations, copies, syscalls per request); rewrite or remove what's slow; benchmark against other Mojo frameworks and the fastest Rust/Go servers.
 - [x] A graceful stop of an idle app took about 100 ms: workers saw the stop flag only on their 100 ms poll timeout, and `serve_until_signal` checked for signals every 50 ms. Each reactor now advertises its wake fd in its worker's stats cell and the scheduler wakes it on stop; the signal wait wakes on the signal itself. SIGTERM to exit went from 101 ms to 4 ms (2026-11-19).
 - [x] Fuzzers for the database parsers: PostgreSQL messages, MySQL packets and rows, RESP replies, BSON and OP_MSG, ClickHouse RowBinary.
 - [x] Database tests in CI: `pixi run ci` (`tools/ci.sh`) runs `pixi run tests-db` when Docker is up or `DODO_DB_NO_COMPOSE=1`, and its last line says when it skipped them.
-- [ ] Outgoing calls on the event loop (ADR-0006), in four PRs:
-  - [x] The API: `Calls`, `Calling`, `OnLoop`, the `may_call`/`calling`/`start`/`finish` handler methods, every middleware split into start and finish, and the blocking fallback (`docs/calls.md`).
-  - [x] HTTP/1.1 calls on the unified loop: cleartext and TLS, non-blocking connect, async DNS, a pool per worker, timeouts and cancel; park the H1 connection or H2 stream and drive `start`/`finish`.
-  - [ ] HTTP/2 outgoing calls.
-  - [ ] The other server loops (`serve_cancellable`, the H1-only multi-worker loop, streaming) and the steps for `CancelHandler`/`WithCancel`/`WithRaises`.
+- [x] Outgoing calls, step 1 of 4: the API: `Calls`, `Calling`, `OnLoop`, the `may_call`/`calling`/`start`/`finish` handler methods, every middleware split into start and finish, and the blocking fallback (`docs/calls.md`).
+- [x] Outgoing calls, step 2 of 4: HTTP/1.1 calls on the unified loop: cleartext and TLS, non-blocking connect, async DNS, a pool per worker, timeouts and cancel; park the H1 connection or H2 stream and drive `start`/`finish`.
 
 ## Claude (after the items above are unblocked)
 
@@ -36,11 +47,9 @@ Gaps between today and a production-grade REST API:
 - [ ] Live-server checks: `tests/live/` runs h2spec and the Autobahn WebSocket suite against `tests/live/live_server.mojo`, with ASan/TSan through `LIVE_SANITIZE`. Still missing: curl/h2load interop, the audit probes (`research/flare-audit/probe.py`), and a CI job that runs them.
 - [ ] `RequestView` (zero-copy request) has no server loop since `serve_view` was removed. The performance pass decides whether the unified loop parses into it or it is deleted.
 - [ ] Keep-alive idle timeout defaults to 500 ms; `docs/design.md` says 5 s. Settle it in the performance pass (short is cheaper under load, long saves reconnects).
-- [ ] Model workers (ADR-0005): supervised child processes for models and kernels, shared-memory handoff, per-worker CPU/RAM/GPU limits as ratios or amounts of the box (container or machine), restarts, `/healthz` and `/readyz`.
 - [x] Database drivers (ADR-0009): PostgreSQL/CockroachDB, MySQL/MariaDB, SQLite, Redis/Valkey, MongoDB and ClickHouse in `dodo.db`, one shared pool, unit tests in `tests/db/`, Docker suites in `tests/live/db/` (`pixi run tests-db`).
 - [x] `blocking=True` on App routes (ADR-0004, ADR-0009), so a typed handler that queries a database runs on the offload pool. Usage guide: `docs/databases.md`.
 - [x] Database migrations (ADR-0010): `db.migrate(Migrations.from_dir("migrations"))` on `Postgres`, `MySql` and `Sqlite`; checksums, a `dodo_migrations` table, safe when several processes start at once. A `dodo migrate` CLI can wrap it later.
-- [ ] PostgreSQL `LISTEN/NOTIFY` and `COPY` (ADR-0011): `PgListener` with `listen`, `wait` and reconnecting by itself, `db.notify`, `copy_in`/`copy_out` and their streaming forms, text and CSV formats.
 - [ ] Database follow-ups when someone needs them: prepared-statement caches (PostgreSQL, MySQL, SQLite), ClickHouse bulk insert in RowBinary, MongoDB replica sets and `mongodb+srv://`, Redis pub/sub on a dedicated connection, typed dates.
 - [x] App API (ADR-0008): `App`, compile-time `{name}` paths, typed-argument handlers, struct or `Response` returns, one shared app state, problem+json errors.
 - [x] Shrink the `dodo` root to what an app needs (ADR-0008 point 8).

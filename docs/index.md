@@ -13,10 +13,10 @@ Every relative link below is a file of these docs. `tools/save_docs.py dodo` wri
 - [Mojo ecosystem: what can help dodo](ecosystem.md): A survey of the 77 packages on the modular-community channel, done on 2026-11-04.
 - [Engineering standards](engineering-standards.md): These apply to everyone working on dodo, human or agent.
 - [Claiming the dodo name](naming.md): Checked 2026-10-26.
+- [Todo](todo.md): v1 is REST + AI (`docs/design.md` §9 and §11).
 
 ## Decisions (ADRs)
 
-- [ADR template](adr/0000-template.md): What problem or force makes this decision necessary.
 - [ADR-0001: License dodo under Apache-2.0](adr/0001-license-apache-2.0.md): dodo is meant for production use by companies, and it reuses MIT-licensed code from Lightbug.
 - [ADR-0002: Wrap Python agent frameworks behind a Mojo API](adr/0002-python-frameworks-behind-mojo-api.md): Most agent tooling (LangGraph, LangChain, PydanticAI, the OpenAI and Claude agent SDKs) is in Python.
 - [ADR-0003: Fork Flare as dodo's networking core](adr/0003-fork-flare-core.md): dodo planned to write its own networking core after Lightbug failed our audit.
@@ -28,6 +28,8 @@ Every relative link below is a file of these docs. `tools/save_docs.py dodo` wri
 - [ADR-0009: Native database drivers](adr/0009-database-drivers.md): A web backend needs a database, and dodo has no way to reach one.
 - [ADR-0010: Database migrations](adr/0010-database-migrations.md): ADR-0009 shipped the SQL drivers without a way to change a schema over time.
 - [ADR-0011: PostgreSQL LISTEN/NOTIFY and COPY](adr/0011-postgres-listen-notify-and-copy.md): ADR-0009 left PostgreSQL's `LISTEN/NOTIFY` and `COPY` out of v1.
+- [0012: Models run through native Mojo, never Python](adr/0012-native-mojo-model-runtime.md): v1 now holds `dodo.ai`: loading a model once and serving it from handlers, with a batching queue shared by the workers (design §5).
+- [ADR template](adr/template.md): What problem made this decision needed.
 
 ## Audits
 

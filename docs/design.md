@@ -272,6 +272,7 @@ All profiling output is saved as files plus a JSON summary, so an agent can read
 | 3c. Vision | `dodo.vision`: decoders, GPU preprocessing and postprocessing kernels, pipelines, frame streams over WebSocket | Example: object detection on uploaded images and on a live WebSocket video stream in one file, benchmarked against FastAPI + PyTorch + OpenCV |
 | 4. Profiling | `dodo.prof`, `dodo profile cpu/gpu/vision/harness/mem`, `dodo bench` | One command produces a joint timeline of requests, CPU, GPU, vision stages and agent steps |
 | 5. Edge | Native TLS, HTTP/2 | Passes h2spec; TLS tested with testssl.sh |
+| v1 | Phases 1 to 3 plus model workers, then the performance pass, then a release on the modular-community channel | The Phase 2 and Phase 3 "done when" checks pass on all three platforms |
 | 6. 1.0 | Stable API, docs site, package on the modular-community channel | Used in production by someone other than the author |
 
 ## 10. Related projects (found 2026-10-26)
@@ -308,8 +309,11 @@ The first landscape search only found Lightbug and m0. A closer look at the modu
 | Package names | Mojo/conda package `dodo` (modular-community channel), CLI binary `dodo`, PyPI `dodo-mojo` (only if we ship a pip-installable CLI) | 2026-10-26 |
 | Networking core | **Hard fork of Flare v0.13.0**, renamed and owned by dodo ([ADR-0003](adr/0003-fork-flare-core.md)) | 2026-10-26 |
 | JSON | **Vendored `json` v0.4.2 as `dodo/json`**. `loads` parses with simdjson (C++, through our FFI wrapper, 1.5 to 2.2x faster than the pure-Mojo parser), which stays as the fallback. `Value`, the writer and reflection serde come along; the GPU, schema, query, patch and streaming parts do not. | 2026-10-29 |
+| v1 scope | **REST + AI**: Phases 1 to 3 (HTTP/1.1 and HTTP/2, TLS, outgoing calls, databases, CLI and agent tools, `dodo.ai`, `dodo.gpu`, SSE, WebSockets) plus model workers (ADR-0005). Phases 3b to 5 come after v1. | 2026-12-02 |
+| Platforms | v1 supports and tests **Linux x86-64, Linux aarch64 and macOS arm64**. GPU code is tested on the RTX 5070 (WSL). | 2026-12-02 |
+| Model runtime | **Native Mojo only**: `dodo.ai` runs models through MAX APIs callable from Mojo, never Python on the request path ([ADR-0012](adr/0012-native-mojo-model-runtime.md)) | 2026-12-02 |
+| Performance pass | Runs **last, before the v1 release**, over everything v1 holds | 2026-12-02 |
 
 ### Still open
 
 1. **Concurrency:** confirm thread-per-core + offload (section 3.1) after the Phase 0 spike.
-2. **Minimum platforms for 0.1:** Linux x86_64 only, or also macOS arm64 from day one.
