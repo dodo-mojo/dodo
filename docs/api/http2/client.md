@@ -455,6 +455,14 @@ def headers_received(self, sid: Int) raises -> Bool
 
 ``True`` once the response HEADERS block on ``sid`` is fully received (END_HEADERS observed). Body / trailers may still be arriving.
 
+#### `Http2ClientConnection.body_bytes`
+
+```mojo
+def body_bytes(self, sid: Int) raises -> Int
+```
+
+How many response body bytes ``sid`` holds so far.
+
 #### `Http2ClientConnection.stream_ended`
 
 ```mojo

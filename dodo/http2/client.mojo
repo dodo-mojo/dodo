@@ -439,16 +439,17 @@ struct Http2ClientConnection(Defaultable, Movable):
                 layer cannot report as a frame (malformed frame header,
                 etc.).
         """
-        for i in range(len(data)):
-            self.inbox.append(data[i])
-        # Drain frames until we run out of complete ones.
+        self.inbox.extend(data)
+        # Drain frames until we run out of complete ones. ``pos`` walks
+        # the buffer; the consumed bytes are dropped once, at the end.
+        var pos = 0
         var window_updated = False
         while True:
-            if len(self.inbox) >= 9:
+            if len(self.inbox) - pos >= 9:
                 var frame_size = (
-                    (Int(self.inbox[0]) << 16)
-                    | (Int(self.inbox[1]) << 8)
-                    | Int(self.inbox[2])
+                    (Int(self.inbox[pos]) << 16)
+                    | (Int(self.inbox[pos + 1]) << 8)
+                    | Int(self.inbox[pos + 2])
                 )
                 if frame_size > self.config.max_frame_size:
                     # sec 4.2: a frame over the size we advertised is a
@@ -462,16 +463,11 @@ struct Http2ClientConnection(Defaultable, Movable):
                         self.outbox.extend(Span(encode_frame(gerr[gi])))
                     self.inbox = List[UInt8]()
                     return
-            var span = Span[UInt8, _](self.inbox)
-            var got = parse_frame(span)
+            var got = parse_frame(Span[UInt8, _](self.inbox)[pos:])
             if not got:
                 break
-            var frame = got.value().copy()
-            var consumed = 9 + frame.header.length
-            var rest = List[UInt8](capacity=len(self.inbox) - consumed)
-            for i in range(consumed, len(self.inbox)):
-                rest.append(self.inbox[i])
-            self.inbox = rest^
+            var frame = got.take()
+            pos += 9 + frame.header.length
             # PUSH_PROMISE from the server: we never opt in
             # (SETTINGS_ENABLE_PUSH=0 in our preface SETTINGS), so it is a
             # connection error of type PROTOCOL_ERROR (RFC 9113 sec 8.4).
@@ -548,6 +544,8 @@ struct Http2ClientConnection(Defaultable, Movable):
                 var rb = encode_frame(reply[i])
                 for j in range(len(rb)):
                     self.outbox.append(rb[j])
+        if pos > 0:
+            self.inbox = List[UInt8](Span[UInt8, _](self.inbox)[pos:])
         # Process responses and resets from the same read before sending
         # more upload bytes on newly granted credit.
         if window_updated and not self.conn.goaway_sent:
@@ -1084,21 +1082,11 @@ struct Http2ClientConnection(Defaultable, Movable):
             self.outbox.append(bytes[i])
 
     def _send_rst_stream(mut self, sid: Int, error_code: Int) -> None:
-        """Queue a RST_STREAM frame (RFC 9113 §6.4)."""
-        var f = Frame()
-        f.header.type = FrameType.RST_STREAM()
-        f.header.stream_id = sid
-        f.header.flags = FrameFlags(UInt8(0))
-        var p = List[UInt8]()
-        p.append(UInt8((error_code >> 24) & 0xFF))
-        p.append(UInt8((error_code >> 16) & 0xFF))
-        p.append(UInt8((error_code >> 8) & 0xFF))
-        p.append(UInt8(error_code & 0xFF))
-        f.payload = p^
-        f.header.length = len(f.payload)
-        var bytes = encode_frame(f)
-        for i in range(len(bytes)):
-            self.outbox.append(bytes[i])
+        """Queue a RST_STREAM frame (RFC 9113 §6.4). The connection
+        remembers ``sid``, so what the server had in flight on it is
+        ignored rather than taken as a protocol error."""
+        var f = self.conn._rst_stream_frame(sid, error_code)
+        self.outbox.extend(Span(encode_frame(f)))
 
     # ── Inbound completion polling ───────────────────────────────────────
 
@@ -1286,7 +1274,13 @@ struct Http2ClientConnection(Defaultable, Movable):
         arriving."""
         if sid not in self.conn.streams:
             return False
-        return self.conn.streams[sid].copy().headers_complete
+        return self.conn.streams[sid].headers_complete
+
+    def body_bytes(self, sid: Int) raises -> Int:
+        """How many response body bytes ``sid`` holds so far."""
+        if sid not in self.conn.streams:
+            return 0
+        return len(self.conn.streams[sid].data)
 
     def stream_ended(self, sid: Int) raises -> Bool:
         """``True`` once the peer has ENDed (END_STREAM) or RESET the
@@ -1296,7 +1290,7 @@ struct Http2ClientConnection(Defaultable, Movable):
         if sid not in self.conn.streams:
             # An already-popped / never-opened stream counts as ended.
             return True
-        var s = self.conn.streams[sid].copy()
+        ref s = self.conn.streams[sid]
         return s.data_complete or s.state.value == StreamState.CLOSED().value
 
     def drain_body(mut self, sid: Int) raises -> List[UInt8]:
@@ -1351,6 +1345,8 @@ struct Http2ClientConnection(Defaultable, Movable):
         try:
             if sid in self.conn.streams:
                 _ = self.conn.streams.pop(sid)
+            if sid in self._stream_errors:
+                _ = self._stream_errors.pop(sid)
             self._discard_pending_body(sid)
         except:
             pass

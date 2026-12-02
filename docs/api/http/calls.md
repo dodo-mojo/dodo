@@ -138,13 +138,14 @@ Fields:
 - `request` (`Request`): The request to send; ``url`` is a full URL.
 - `timeout_ms` (`Int`): How long the call may take in all.
 - `tls` (`TlsConfig`): How an ``https://`` call checks the server: the setting on ``OnLoop``, or the default (OpenSSL's default CA bundle).
+- `h2c` (`Bool`): An ``http://`` call speaks HTTP/2 from its first byte (h2c with prior knowledge).
 
 Implemented traits: `AnyType`, `Deinitable`, `Movable`
 
 #### `OutgoingCall.__init__`
 
 ```mojo
-def __init__(out self, var request: Request, timeout_ms: Int, tls: TlsConfig = TlsConfig(Int(1), String(""), String(""), String(""), String(""), List(), True))
+def __init__(out self, var request: Request, timeout_ms: Int, tls: TlsConfig = TlsConfig(Int(1), String(""), String(""), String(""), String(""), List(), True), h2c: Bool = False)
 ```
 
 ### `Calls`
@@ -197,6 +198,14 @@ def use_tls(mut self, tls: TlsConfig)
 ```
 
 Check ``https://`` servers with ``tls`` for the calls asked for from now on. ``OnLoop`` sets this from its ``tls`` setting.
+
+#### `Calls.use_h2c`
+
+```mojo
+def use_h2c(mut self, on: Bool = True)
+```
+
+Speak HTTP/2 to ``http://`` servers from the first byte (h2c with prior knowledge) for the calls asked for from now on. Only for servers known to speak it: one that does not fails the call. ``https://`` calls pick HTTP/2 by themselves when the server offers it. ``OnLoop`` sets this from its ``h2c`` setting.
 
 #### `Calls.round`
 

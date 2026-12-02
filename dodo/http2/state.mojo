@@ -59,6 +59,10 @@ comptime _RESET_BY_US_REMEMBERED: Int = 1024
 """How many of our own RST_STREAMs are remembered for ignoring the
 peer's in-flight frames. Bounded so a reset flood cannot grow it."""
 
+comptime _DROP_QUIETLY: Int = -1
+"""``header_block_refuse`` for a block on a stream the client reset: the
+block is decoded and dropped, with no RST_STREAM back."""
+
 
 def _is_valid_field_value(v: String) -> Bool:
     """RFC 9113 sec 8.2.1: no NUL / CR / LF, no leading or trailing SP
@@ -325,6 +329,9 @@ struct Connection(Copyable, Defaultable):
     var hpack_encoder: HpackEncoder
     var max_frame_size: Int
     var max_concurrent_streams: Int
+    var peer_max_concurrent_streams: Int
+    """The peer's SETTINGS_MAX_CONCURRENT_STREAMS: how many streams we
+    may open at once (RFC 9113 sec 5.1.2). 100 until its SETTINGS say."""
     var max_request_body_size: Int
     """Maximum buffered request bytes per stream; defaults to 10 MiB.
 
@@ -431,13 +438,14 @@ struct Connection(Copyable, Defaultable):
     """Connection-level WINDOW_UPDATE credit held back while
     ``buffered_request_bytes`` is over the cap."""
     var reset_by_us: List[Int]
-    """Streams we sent RST_STREAM on, most recent last, bounded. DATA the
-    peer had in flight for them is dropped quietly, so it does not
+    """Streams we sent RST_STREAM on, most recent last, bounded. DATA (and,
+    on a client, the reply HEADERS) the peer had in flight for them is
+    dropped quietly, so it does not
     become a connection-level STREAM_CLOSED that tears down every other
     stream."""
     var header_block_refuse: Int
     """Non-zero: the open block belongs to a stream being refused, with
-    this RST_STREAM error code. The block is still decoded when it
+    this RST_STREAM error code, or ``_DROP_QUIETLY``. The block is still decoded when it
     completes -- RFC 9113 sec 4.3: every header block updates the
     connection-wide HPACK context, refused or not."""
     var header_block_continuations: Int
@@ -460,6 +468,7 @@ struct Connection(Copyable, Defaultable):
         self.hpack_encoder = HpackEncoder()
         self.max_frame_size = H2_DEFAULT_FRAME_SIZE
         self.max_concurrent_streams = 100
+        self.peer_max_concurrent_streams = 100
         self.max_request_body_size = 10 * 1024 * 1024
         self.initial_window_size = 65535
         self.peer_initial_window_size = 65535
@@ -867,6 +876,8 @@ struct Connection(Copyable, Defaultable):
 
         var refuse = self.header_block_refuse
         self.header_block_refuse = 0
+        if refuse == _DROP_QUIETLY:
+            return out^
         if refuse != 0:
             # Decoded only to keep HPACK in step; the fields are dropped.
             out.append(self._rst_stream_frame(sid, refuse))
@@ -1267,6 +1278,8 @@ struct Connection(Copyable, Defaultable):
                             self._put_stream(st2^)
                 elif id == 0x5:  # SETTINGS_MAX_FRAME_SIZE
                     self.max_frame_size = v
+                elif id == 0x3:  # SETTINGS_MAX_CONCURRENT_STREAMS
+                    self.peer_max_concurrent_streams = v
                 elif id == 0x1:  # SETTINGS_HEADER_TABLE_SIZE
                     # The *peer's* decoder limit: it bounds what our
                     # encoder may index (RFC 9113 sec 6.5.2), never our
@@ -1361,8 +1374,15 @@ struct Connection(Copyable, Defaultable):
             # push disabled the server never opens one, so a response
             # HEADERS on an id the client has no stream for (idle, or
             # even) is an unexpected stream identifier.
+            var refuse = 0
             if self.is_client and f.header.stream_id not in self.streams:
-                return self._conn_error(Http2ErrorCode.PROTOCOL_ERROR().value)
+                if f.header.stream_id not in self.reset_by_us:
+                    return self._conn_error(
+                        Http2ErrorCode.PROTOCOL_ERROR().value
+                    )
+                # sec 5.1: a reply the server sent before our RST_STREAM
+                # reached it. Decoded for HPACK, then dropped quietly.
+                refuse = _DROP_QUIETLY
             # sec 5.1: a stream the peer already ended, or one it has
             # closed, must not carry another HEADERS. A second HEADERS
             # on an open stream is trailers and must end the stream.
@@ -1370,7 +1390,6 @@ struct Connection(Copyable, Defaultable):
             # once: the block must still be decoded (sec 4.3), or its
             # dynamic-table inserts are lost and every later block on the
             # connection decodes against the wrong table.
-            var refuse = 0
             if f.header.stream_id in self.streams:
                 var prev = self.streams[f.header.stream_id].copy()
                 var st = prev.state.value

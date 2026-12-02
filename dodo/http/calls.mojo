@@ -124,16 +124,21 @@ struct OutgoingCall(Movable):
     var tls: TlsConfig
     """How an ``https://`` call checks the server: the setting on
     ``OnLoop``, or the default (OpenSSL's default CA bundle)."""
+    var h2c: Bool
+    """An ``http://`` call speaks HTTP/2 from its first byte (h2c with
+    prior knowledge)."""
 
     def __init__(
         out self,
         var request: Request,
         timeout_ms: Int,
         tls: TlsConfig = TlsConfig(),
+        h2c: Bool = False,
     ):
         self.request = request^
         self.timeout_ms = timeout_ms
         self.tls = tls.copy()
+        self.h2c = h2c
 
 
 struct Calls(Movable):
@@ -149,6 +154,7 @@ struct Calls(Movable):
     var _round: Int
     var _notes: Dict[String, String]
     var _tls: TlsConfig
+    var _h2c: Bool
 
     def __init__(out self):
         self._waiting = List[OutgoingCall]()
@@ -156,6 +162,7 @@ struct Calls(Movable):
         self._round = 0
         self._notes = Dict[String, String]()
         self._tls = TlsConfig()
+        self._h2c = False
 
     # ── Asking for calls ────────────────────────────────────────────────────
 
@@ -187,13 +194,23 @@ struct Calls(Movable):
         is a full ``http://`` or ``https://`` URL. Returns the reply's
         number."""
         var number = len(self._replies) + len(self._waiting)
-        self._waiting.append(OutgoingCall(req^, timeout_ms, self._tls))
+        self._waiting.append(
+            OutgoingCall(req^, timeout_ms, self._tls, self._h2c)
+        )
         return number
 
     def use_tls(mut self, tls: TlsConfig):
         """Check ``https://`` servers with ``tls`` for the calls asked for
         from now on. ``OnLoop`` sets this from its ``tls`` setting."""
         self._tls = tls.copy()
+
+    def use_h2c(mut self, on: Bool = True):
+        """Speak HTTP/2 to ``http://`` servers from the first byte (h2c
+        with prior knowledge) for the calls asked for from now on. Only
+        for servers known to speak it: one that does not fails the call.
+        ``https://`` calls pick HTTP/2 by themselves when the server
+        offers it. ``OnLoop`` sets this from its ``h2c`` setting."""
+        self._h2c = on
 
     # ── Reading replies ─────────────────────────────────────────────────────
 

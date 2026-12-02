@@ -65,10 +65,19 @@ struct OnLoop[Inner: Calling](Copyable, Handler):
     var tls: TlsConfig
     """How ``https://`` calls check the server: a CA file, a client
     certificate. One setting covers every call this handler makes."""
+    var h2c: Bool
+    """``http://`` calls speak HTTP/2 from the first byte; see
+    :meth:`Calls.use_h2c`."""
 
-    def __init__(out self, var inner: Self.Inner, tls: TlsConfig = TlsConfig()):
+    def __init__(
+        out self,
+        var inner: Self.Inner,
+        tls: TlsConfig = TlsConfig(),
+        h2c: Bool = False,
+    ):
         self.inner = inner^
         self.tls = tls.copy()
+        self.h2c = h2c
 
     def serve(self, req: Request) raises -> Response:
         """Run every step here, with blocking calls. A server loop that
@@ -85,12 +94,14 @@ struct OnLoop[Inner: Calling](Copyable, Handler):
         self, req: Request, mut calls: Calls
     ) raises -> Optional[Response]:
         calls.use_tls(self.tls)
+        calls.use_h2c(self.h2c)
         return self.inner.start(req, calls)
 
     def finish(
         self, req: Request, mut calls: Calls
     ) raises -> Optional[Response]:
         calls.use_tls(self.tls)
+        calls.use_h2c(self.h2c)
         return self.inner.finish(req, calls)
 
     def route_list(self) raises -> List[RouteInfo]:
@@ -142,9 +153,11 @@ def _call_blocking(call: OutgoingCall) -> CallReply:
     client has no deadline for the whole call.
     """
     try:
-        var client = HttpClient(
-            call.tls, timeout_ms=call.timeout_ms
-        ).with_read_timeout(call.timeout_ms)
+        var client = (
+            HttpClient(call.tls, timeout_ms=call.timeout_ms)
+            .with_read_timeout(call.timeout_ms)
+            .with_h2c(prior_knowledge=call.h2c)
+        )
         return CallReply(client.send(call.request))
     except e:
         var message = String(e)

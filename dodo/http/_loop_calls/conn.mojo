@@ -1,16 +1,18 @@
-"""``CallConn``: one outgoing HTTP/1.1 connection of the loop client.
+"""``CallConn``: one outgoing connection of the loop client, HTTP/1.1
+or HTTP/2.
 
 The socket is non-blocking and every method returns at once: a step
 either finishes or says which edge (readable or writable) it waits for.
 :class:`LoopClient` drives the phases; this file only moves bytes.
 """
 
-from std.collections import List, Optional
+from std.collections import Dict, List, Optional
 from std.ffi import ErrNo, c_int, c_size_t, c_uint, get_errno
 from std.memory import stack_allocation, unsafe_memcpy
 
 from dodo.http._client.parse import H1ResponseReader
 from dodo.http._reactor.tls_transport import TLS_HANDSHAKE, TlsTransport
+from dodo.http2.client import Http2ClientConnection
 from dodo.net import SocketAddr
 from dodo.net._libc import (
     MSG_NOSIGNAL,
@@ -52,6 +54,8 @@ comptime READING = 5
 """Reading the response."""
 comptime IDLE = 6
 """In the pool, waiting for the next request; read only to see it close."""
+comptime MULTIPLEXED = 7
+"""HTTP/2: streams come and go, and the socket is always read."""
 
 
 # ── What one I/O step came to ──────────────────────────────────────────────
@@ -113,6 +117,13 @@ struct CallConn(Movable):
     """The interest the reactor has for the socket."""
     var error: String
     """Why the last step failed."""
+    var h2: Optional[Http2ClientConnection]
+    """The HTTP/2 state, once TLS picked ``h2`` or from the start for
+    h2c."""
+    var streams: Dict[Int, Int]
+    """HTTP/2 stream id to the exchange on it."""
+    var draining: Bool
+    """HTTP/2 after a GOAWAY: no new streams; closes once empty."""
 
     def __init__(
         out self,
@@ -146,6 +157,9 @@ struct CallConn(Movable):
         self.timer = 0
         self.interest = 0
         self.error = String()
+        self.h2 = Optional[Http2ClientConnection]()
+        self.streams = Dict[Int, Int]()
+        self.draining = False
 
     def fd(self) -> Int:
         return Int(self.sock.fd)
@@ -235,6 +249,27 @@ struct CallConn(Movable):
         self.out = bytes^
         self.out_pos = 0
 
+    def queue(mut self, var bytes: List[UInt8]):
+        """Add ``bytes`` after what is still waiting to be sent."""
+        if len(bytes) == 0:
+            return
+        if self.out_pos >= len(self.out):
+            self.out = bytes^
+            self.out_pos = 0
+            return
+        if self.out_pos > 0:
+            var left = List[UInt8](
+                capacity=len(self.out) - self.out_pos + len(bytes)
+            )
+            left.extend(Span(self.out)[self.out_pos :])
+            self.out = left^
+            self.out_pos = 0
+        self.out.extend(bytes^)
+
+    def has_output(self) -> Bool:
+        """Bytes are waiting to be sent."""
+        return self.out_pos < len(self.out)
+
     def send_out(mut self) raises -> Int:
         """Send what is left of ``out``. ``IO_DONE`` once all of it went."""
         while self.out_pos < len(self.out):
@@ -305,8 +340,15 @@ struct CallConn(Movable):
             return -IO_FAILED
 
     def close_politely(mut self):
-        """Send TLS ``close_notify`` when the socket takes it; the
-        connection is closing anyway."""
+        """Send an HTTP/2 GOAWAY and TLS ``close_notify`` when the socket
+        takes them; the connection is closing anyway."""
+        if self.h2 and self.phase == MULTIPLEXED:
+            self.h2.value().send_goaway(0, 0)
+            self.queue(self.h2.value().drain())
+            try:
+                _ = self.send_out()
+            except:
+                pass
         if self.tls:
             try:
                 self.tls.value().send_close_notify()

@@ -40,7 +40,12 @@ def _backend() raises -> Router:
     r.get("/a", _a)
     r.get("/b", _b)
     r.post("/echo", _echo)
+    r.post("/version", _version)
     return r^
+
+
+def _version(req: Request) raises -> Response:
+    return ok(req.version)
 
 
 def _token(req: Request) raises -> Response:
@@ -295,6 +300,24 @@ def test_post_sends_the_body_and_content_type() raises:
     finally:
         kill_forked_server(pid)
     assert_equal(body, 'application/json|{"x":1}')
+
+
+def test_h2c_on_on_loop_reaches_the_blocking_client() raises:
+    var srv = HttpServer.bind(SocketAddr.localhost(0))
+    var url = String(
+        "http://127.0.0.1:", Int(srv.local_addr().port), "/version"
+    )
+    var pid = fork_server(srv^, _backend())
+    var h2c: String
+    var h1: String
+    try:
+        var req = Request(method="POST", url="/")
+        h2c = serve_steps_blocking(OnLoop(_Post(url), h2c=True), req).text()
+        h1 = serve_steps_blocking(OnLoop(_Post(url)), req).text()
+    finally:
+        kill_forked_server(pid)
+    assert_equal(h2c, "HTTP/2")
+    assert_equal(h1, "HTTP/1.1")
 
 
 def test_failed_calls_say_why() raises:

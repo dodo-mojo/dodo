@@ -43,9 +43,8 @@ def _build_h2_request_headers(
 
     Lower-cases header names per RFC 9113 §8.1.2 and strips the
     connection-level headers RFC 9113 §8.2.2 forbids on h2.
-    Appends ``user-agent`` and ``authorization`` from the
-    HttpClient instance fields if they are not already present
-    on the request's HeaderMap.
+    Appends ``user-agent``, ``accept: */*`` and ``authorization``
+    when the request's HeaderMap has none, as the HTTP/1.1 head does.
     """
     var extra = List[HpackHeader]()
     for i in range(extra_headers.len()):
@@ -71,6 +70,8 @@ def _build_h2_request_headers(
         extra.append(HpackHeader(lk^, v))
     if extra_headers.get("User-Agent").byte_length() == 0:
         extra.append(HpackHeader("user-agent", user_agent))
+    if extra_headers.get("Accept").byte_length() == 0:
+        extra.append(HpackHeader("accept", "*/*"))
     if (
         auth_header.byte_length() > 0
         and extra_headers.get("Authorization").byte_length() == 0

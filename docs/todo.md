@@ -4,7 +4,7 @@
 
 v1 is REST + AI (`docs/design.md` §9 and §11). In this order:
 
-- [ ] HTTP/2 outgoing calls (ADR-0006, step 3 of 4): a TLS origin that picks `h2` through ALPN carries many calls on one connection. Work in progress on branch `feat/h2-calls` (in `git stash`).
+- [x] HTTP/2 outgoing calls (ADR-0006, step 3 of 4): a TLS origin that picks `h2` through ALPN carries many calls on one connection, and `OnLoop(h2c=True)` opts `http://` calls in to h2c.
 - [ ] Outgoing calls on the other server loops (ADR-0006, step 4 of 4): `serve_cancellable`, the H1-only multi-worker loop, streaming, and the steps for `CancelHandler`/`WithCancel`/`WithRaises`.
 - [ ] PostgreSQL `LISTEN/NOTIFY` and `COPY` (ADR-0011): `PgListener` with `listen`, `wait` and reconnecting by itself, `db.notify`, `copy_in`/`copy_out` and their streaming forms, text and CSV formats.
 - [ ] Spike: add MAX to the pixi env and check what MAX 26.7 lets Mojo do to load and run a model, on macOS arm64 and the RTX 5070 (ADR-0012).

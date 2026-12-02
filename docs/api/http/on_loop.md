@@ -31,6 +31,7 @@ Fields:
 
 - `inner` (`Inner`): The handler that makes the calls.
 - `tls` (`TlsConfig`): How ``https://`` calls check the server: a CA file, a client certificate. One setting covers every call this handler makes.
+- `h2c` (`Bool`): ``http://`` calls speak HTTP/2 from the first byte; see :meth:`Calls.use_h2c`.
 
 Implemented traits: `AnyType`, `Copyable`, `Deinitable`, `Handler`, `Movable`
 
@@ -41,7 +42,7 @@ Aliases:
 #### `OnLoop.__init__`
 
 ```mojo
-def __init__(out self, var inner: Inner, tls: TlsConfig = TlsConfig(Int(1), String(""), String(""), String(""), String(""), List(), True))
+def __init__(out self, var inner: Inner, tls: TlsConfig = TlsConfig(Int(1), String(""), String(""), String(""), String(""), List(), True), h2c: Bool = False)
 ```
 
 #### `OnLoop.serve`
