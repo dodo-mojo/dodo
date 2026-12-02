@@ -122,6 +122,71 @@ def main() raises:
 
 Why it works this way: [ADR-0010](adr/0010-database-migrations.md).
 
+## PostgreSQL: LISTEN/NOTIFY
+
+A listener wakes up when another session commits a `NOTIFY`, with no polling:
+
+```mojo
+from dodo.db.postgres import PgEvent
+
+var listener = db.listener()          # or PgListener(url)
+listener.listen("jobs")
+while True:
+    var event = listener.wait(30_000)
+    if event.kind == PgEvent.NOTIFICATION:
+        handle(event.channel, event.payload)
+    elif event.kind == PgEvent.RECONNECTED:
+        catch_up()                    # notifications may have been missed
+    # PgEvent.TIMEOUT: nothing came in 30 s
+```
+
+```mojo
+db.notify("jobs", "42")               # sent at once
+var tx = db.transaction()
+tx.notify("jobs", "43")               # sent on commit, not before
+tx.commit()
+```
+
+- **Treat a notification as a nudge, not as the data.** Keep the work in a table and reread it from a position you store. A notification sent while a listener is away is lost, so a missed one should cost one timeout, never data.
+- A listener holds one connection of its own, outside the pool. When it breaks, the listener opens a new one (backoff 100 ms doubling to 5 s), listens again on every channel and returns `RECONNECTED`. `wait` raises only for what a retry can't fix: failed authentication, a refused `LISTEN`. Making a listener connects at once, so a server that is down or a wrong host raises right there. After `close()` every call raises a `USAGE` error.
+- `wait` blocks its thread. Run the loop on a thread of its own or in a `blocking=True` handler, keep it short, and do the work elsewhere. The server queues notifications for a slow listener and fails `NOTIFY` once that queue is full.
+- Notifications are sent on commit; identical ones in one transaction are sent once. A payload must be shorter than 8,000 bytes and a channel name 1 to 63 bytes; `notify` and `listen` refuse more with a `USAGE` error. Channel names are quoted, so any text is safe and case is kept.
+- `unlisten(channel)` and `unlisten_all()` stop them. CockroachDB has no `LISTEN`: `listen` raises its error.
+
+## PostgreSQL: COPY
+
+`COPY` loads or dumps many rows in one statement, about three times faster than batched `INSERT`s (a million rows in about 1 s against 3 s with 1,000-row `INSERT`s, measured by the live suite on a laptop). The data is in the format the SQL names: text (tab-separated, `\N` for `NULL`) or CSV.
+
+```mojo
+var rows = db.copy_in("copy prices (day, symbol, close) from stdin with (format csv)", csv_text)
+var dump = db.copy_out("copy (select * from prices where day = '2026-11-10') to stdout with (format csv)")
+```
+
+To stream instead of holding it all in memory, start the copy on a connection you hold: a transaction, or one checked out with `db.connection()`. The copy borrows it until it ends.
+
+```mojo
+var conn = db.connection()
+var copy = conn.conn().copy_in_start("copy prices from stdin with (format csv)")
+for line in lines:
+    copy.write(line)                  # rows may span writes
+var copied = copy.finish()
+
+var out = conn.conn().copy_out_start("copy prices to stdout")
+while True:
+    var chunk = out.next_chunk()      # one row per chunk from PostgreSQL
+    if not chunk:
+        break
+    save(chunk.value())
+```
+
+- A bad row fails the whole copy: nothing is kept, the server's error is raised (by `copy_in` or `finish`), and the connection stays usable.
+- `abort(reason)` ends a copy keeping nothing. Dropping a `PgCopyIn` without `finish` aborts it; dropping a `PgCopyOut` early reads and drops the rest.
+- On a transaction (`tx.copy_in_start(...)`) the copy commits or rolls back with the transaction. While a copy runs, any other call on its connection raises a `USAGE` error.
+- `COPY` through `query` or `execute_script` raises a `USAGE` error that names the right method. CockroachDB supports text and CSV `COPY` too.
+- The bytes go through as they are, so a binary-format `COPY` works if you encode it yourself; dodo has no helpers for that format yet.
+
+Why both work this way: [ADR-0011](adr/0011-postgres-listen-notify-and-copy.md).
+
 ## Redis and Valkey
 
 ```mojo
@@ -219,4 +284,4 @@ Kinds: `CONNECT`, `AUTH`, `IO`, `PROTOCOL`, `SERVER`, `DECODE`, `POOL_TIMEOUT`, 
 
 ## Testing
 
-`pixi run tests` covers the parts that need no server: SQLite, BSON, the wire codecs, URLs, rows and errors. `pixi run tests-db` starts every database in Docker (`tests/live/db/compose.yaml`) and runs the driver suites against them, TLS included. Set `DODO_DB_NO_COMPOSE=1` when the containers are already up.
+`pixi run tests` covers the parts that need no server: SQLite, BSON, the wire codecs, URLs, rows and errors, and the PostgreSQL listener and `COPY` against a fake server. `pixi run tests-db` starts every database in Docker (`tests/live/db/compose.yaml`) and runs the driver suites against them, TLS included. Set `DODO_DB_NO_COMPOSE=1` when the containers are already up.

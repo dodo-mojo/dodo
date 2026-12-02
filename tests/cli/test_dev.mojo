@@ -61,12 +61,17 @@ def test_edit_is_seen_once() raises:
 
 
 def test_edit_right_after_a_look_is_seen() raises:
-    # No sleep: the edit can land in the same tick of the file system's
-    # clock as the look, so the change time alone may not move.
+    # An edit can land in the same tick of the file system's clock as the
+    # look, so the change time does not move. Put the old time back to make
+    # that happen every time: only the size tells the edit apart.
     var dir = _project("watch_quick_edit")
+    var lib = join(dir, "src", "lib.mojo")
+    var old_time = join(dir, "old_time")
+    _ = run(["touch", "-r", lib, old_time])
     var watcher = Watcher(dir)
-    with open(join(dir, "src", "lib.mojo"), "w") as file:
+    with open(lib, "w") as file:
         file.write("def f():\n    print(12345)\n")
+    _ = run(["touch", "-r", old_time, lib])
     assert_true(watcher.changed())
 
 

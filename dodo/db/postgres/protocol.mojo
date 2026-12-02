@@ -171,6 +171,27 @@ def sync() -> List[UInt8]:
     return _message("S", List[UInt8]())
 
 
+def copy_data(chunk: Span[UInt8, _]) -> List[UInt8]:
+    """CopyData: raw bytes of a `COPY ... FROM STDIN`. Message edges need
+    not match row edges."""
+    var body = List[UInt8](chunk)
+    return _message("d", body)
+
+
+def copy_done() -> List[UInt8]:
+    return _message("c", List[UInt8]())
+
+
+def copy_fail(reason: String) raises DbError -> List[UInt8]:
+    """CopyFail: ends a `COPY ... FROM STDIN` with an error, so the server
+    keeps none of it."""
+    if has_nul(reason):
+        raise DbError.usage(DB, "copy abort reason can't hold NUL")
+    var body = List[UInt8]()
+    put_cstr(body, reason)
+    return _message("f", body)
+
+
 def terminate() -> List[UInt8]:
     return _message("X", List[UInt8]())
 
@@ -289,6 +310,88 @@ def parse_command_tag(body: Span[UInt8, _]) raises DbError -> Int:
         return Int(String(words[len(words) - 1]))
     except:
         return 0
+
+
+@fieldwise_init
+struct CopyResponse(Copyable):
+    """CopyInResponse (`G`) or CopyOutResponse (`H`): how the server will
+    read or write the rows."""
+
+    var binary: Bool
+    var columns: Int
+
+
+def parse_copy_response(body: Span[UInt8, _]) raises DbError -> CopyResponse:
+    var r = ByteReader(body, DB)
+    var overall = r.u8()
+    if overall != 0 and overall != 1:
+        raise DbError.protocol(DB, String("bad COPY format ", overall))
+    var columns = r.be(2)
+    for _ in range(columns):
+        var format = r.be(2)
+        if format != 0 and format != 1:
+            raise DbError.protocol(
+                DB, String("bad COPY column format ", format)
+            )
+    if not r.done():
+        raise DbError.protocol(DB, "COPY response is longer than it says")
+    return CopyResponse(overall == 1, columns)
+
+
+# ── LISTEN/NOTIFY ───────────────────────────────────────────────────────────
+
+
+comptime MAX_CHANNEL = 63
+"""Longest channel name in bytes. PostgreSQL cuts longer identifiers in
+`LISTEN`, but `pg_notify` refuses them, so they would never meet."""
+
+comptime MAX_PAYLOAD = 7999
+"""Longest notification payload in bytes; the server refuses 8000."""
+
+
+@fieldwise_init
+struct PgNotification(Copyable, Writable):
+    """One NotificationResponse (`A`): a session ran `NOTIFY` and
+    committed."""
+
+    var sender_pid: Int
+    var channel: String
+    var payload: String
+
+    def write_to[W: Writer](self, mut writer: W):
+        writer.write(self.channel, ": ", self.payload)
+
+
+def parse_notification(body: Span[UInt8, _]) raises DbError -> PgNotification:
+    var r = ByteReader(body, DB)
+    var sender_pid = r.be(4)
+    var channel = r.cstr()
+    var payload = r.cstr()
+    if not r.done():
+        raise DbError.protocol(DB, "notification is longer than it says")
+    return PgNotification(sender_pid, channel^, payload^)
+
+
+def quote_channel(name: String) raises DbError -> String:
+    """`name` as a quoted identifier for `LISTEN` and `UNLISTEN`, which
+    take no parameters: in double quotes, with inner ones doubled."""
+    if name.byte_length() == 0:
+        raise DbError.usage(DB, "channel name can't be empty")
+    if name.byte_length() > MAX_CHANNEL:
+        raise DbError.usage(
+            DB, String("channel name is over ", MAX_CHANNEL, " bytes")
+        )
+    if has_nul(name):
+        raise DbError.usage(DB, "channel name can't hold NUL")
+    return '"' + name.replace('"', '""') + '"'
+
+
+def check_payload(payload: String) raises DbError:
+    if payload.byte_length() > MAX_PAYLOAD:
+        raise DbError.usage(
+            DB,
+            String("notification payload is over ", MAX_PAYLOAD, " bytes"),
+        )
 
 
 def _decode_bytea(text: Span[UInt8, _]) raises DbError -> List[UInt8]:

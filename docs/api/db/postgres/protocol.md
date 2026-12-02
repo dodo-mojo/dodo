@@ -83,6 +83,61 @@ comptime OID_FLOAT4 = 700
 comptime OID_FLOAT8 = 701
 ```
 
+### `MAX_CHANNEL`
+
+```mojo
+comptime MAX_CHANNEL = 63
+```
+
+Longest channel name in bytes. PostgreSQL cuts longer identifiers in `LISTEN`, but `pg_notify` refuses them, so they would never meet.
+
+### `MAX_PAYLOAD`
+
+```mojo
+comptime MAX_PAYLOAD = 7999
+```
+
+Longest notification payload in bytes; the server refuses 8000.
+
+## Structs
+
+### `CopyResponse`
+
+```mojo
+struct CopyResponse
+```
+
+CopyInResponse (`G`) or CopyOutResponse (`H`): how the server will read or write the rows.
+
+Fields:
+
+- `binary` (`Bool`)
+- `columns` (`Int`)
+
+Implemented traits: `AnyType`, `Copyable`, `Deinitable`, `Movable`
+
+### `PgNotification`
+
+```mojo
+struct PgNotification
+```
+
+One NotificationResponse (`A`): a session ran `NOTIFY` and committed.
+
+Fields:
+
+- `sender_pid` (`Int`)
+- `channel` (`String`)
+- `payload` (`String`)
+
+Implemented traits: `AnyType`, `Copyable`, `Deinitable`, `Movable`, `Writable`
+
+#### `PgNotification.write_to`
+
+```mojo
+def write_to[W: Writer](self, mut writer: W)
+```
+
 ## Functions
 
 ### `ssl_request`
@@ -143,6 +198,28 @@ Parse, Bind, Describe, Execute and Sync for the unnamed statement, in one buffer
 def sync() -> List[UInt8]
 ```
 
+### `copy_data`
+
+```mojo
+def copy_data(chunk: Span[UInt8]) -> List[UInt8]
+```
+
+CopyData: raw bytes of a `COPY ... FROM STDIN`. Message edges need not match row edges.
+
+### `copy_done`
+
+```mojo
+def copy_done() -> List[UInt8]
+```
+
+### `copy_fail`
+
+```mojo
+def copy_fail(reason: String) raises -> List[UInt8]
+```
+
+CopyFail: ends a `COPY ... FROM STDIN` with an error, so the server keeps none of it.
+
 ### `terminate`
 
 ```mojo
@@ -186,6 +263,32 @@ def parse_command_tag(body: Span[UInt8]) raises -> Int
 ```
 
 The row count in a CommandComplete tag (`INSERT 0 3`, `UPDATE 2`), or 0 for tags without one (`CREATE TABLE`).
+
+### `parse_copy_response`
+
+```mojo
+def parse_copy_response(body: Span[UInt8]) raises -> CopyResponse
+```
+
+### `parse_notification`
+
+```mojo
+def parse_notification(body: Span[UInt8]) raises -> PgNotification
+```
+
+### `quote_channel`
+
+```mojo
+def quote_channel(name: String) raises -> String
+```
+
+`name` as a quoted identifier for `LISTEN` and `UNLISTEN`, which take no parameters: in double quotes, with inner ones doubled.
+
+### `check_payload`
+
+```mojo
+def check_payload(payload: String) raises
+```
 
 ### `type_name`
 

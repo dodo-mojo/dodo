@@ -12,7 +12,10 @@ from ..migrate import (
 from ..param import Param, params_of
 from ..pool import Pool, PoolOptions, Pooled
 from ..rows import Rows
+from . import protocol
 from .connection import PgConfig, PgConnection
+from .copy import PgCopyIn, PgCopyOut
+from .listener import PgListener
 
 
 struct Postgres(Copyable):
@@ -33,16 +36,18 @@ struct Postgres(Copyable):
     """
 
     var _pool: Pool[PgConnection]
+    var _config: PgConfig
 
     def __init__(
         out self, url: String, options: PoolOptions = PoolOptions()
     ) raises DbError:
-        self._pool = Pool[PgConnection](PgConfig.from_url(url), options)
+        self = Postgres(PgConfig.from_url(url), options)
 
     def __init__(
         out self, config: PgConfig, options: PoolOptions = PoolOptions()
     ):
         self._pool = Pool[PgConnection](config, options)
+        self._config = config.copy()
 
     def query(self, sql: String, *params: Param) raises DbError -> Rows:
         """Run one statement; return its rows."""
@@ -58,6 +63,31 @@ struct Postgres(Copyable):
         """Run `;`-separated statements without parameters (schema setup)."""
         var conn = self._pool.acquire()
         return conn.conn().execute_script(sql)
+
+    def notify(self, channel: String, payload: String = "") raises DbError:
+        """Send `payload` to every session listening on `channel`. Inside
+        a transaction it goes out on commit, so use `tx.notify` there."""
+        protocol.check_payload(payload)
+        _ = self.query("select pg_notify($1, $2)", channel, payload)
+
+    def listener(self) raises DbError -> PgListener:
+        """A listener on a connection of its own, outside the pool."""
+        return PgListener(self._config)
+
+    def copy_in(self, sql: String, data: Span[UInt8, _]) raises DbError -> Int:
+        """Run `COPY ... FROM STDIN` with `data` in the format the SQL
+        names (text or CSV); return the number of rows copied. A bad row
+        copies nothing and raises the server's error."""
+        var conn = self._pool.acquire()
+        return conn.conn().copy_in(sql, data)
+
+    def copy_in(self, sql: String, text: String) raises DbError -> Int:
+        return self.copy_in(sql, text.as_bytes())
+
+    def copy_out(self, sql: String) raises DbError -> List[UInt8]:
+        """Run `COPY ... TO STDOUT`; return everything it wrote."""
+        var conn = self._pool.acquire()
+        return conn.conn().copy_out(sql)
 
     def transaction(self) raises DbError -> PgTransaction:
         """Start a transaction on a connection of its own. It rolls back
@@ -163,6 +193,33 @@ struct PgTransaction(Movable):
         """Run `;`-separated statements without parameters, inside the
         transaction."""
         return self._conn.conn().execute_script(sql)
+
+    def notify(mut self, channel: String, payload: String = "") raises DbError:
+        """Like `Postgres.notify`; sent when the transaction commits."""
+        protocol.check_payload(payload)
+        var params: List[Param] = [Param(channel), Param(payload)]
+        _ = self._conn.conn().query("select pg_notify($1, $2)", params)
+
+    def copy_in(
+        mut self, sql: String, data: Span[UInt8, _]
+    ) raises DbError -> Int:
+        return self._conn.conn().copy_in(sql, data)
+
+    def copy_in(mut self, sql: String, text: String) raises DbError -> Int:
+        return self._conn.conn().copy_in(sql, text.as_bytes())
+
+    def copy_in_start(
+        mut self, sql: String
+    ) raises DbError -> PgCopyIn[origin_of(self._conn._conn)]:
+        return self._conn.conn().copy_in_start(sql)
+
+    def copy_out(mut self, sql: String) raises DbError -> List[UInt8]:
+        return self._conn.conn().copy_out(sql)
+
+    def copy_out_start(
+        mut self, sql: String
+    ) raises DbError -> PgCopyOut[origin_of(self._conn._conn)]:
+        return self._conn.conn().copy_out_start(sql)
 
     def commit(mut self) raises DbError:
         _ = self._conn.conn().execute_script("COMMIT")

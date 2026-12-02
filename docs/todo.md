@@ -6,7 +6,7 @@ v1 is REST + AI (`docs/design.md` §9 and §11). In this order:
 
 - [x] HTTP/2 outgoing calls (ADR-0006, step 3 of 4): a TLS origin that picks `h2` through ALPN carries many calls on one connection, and `OnLoop(h2c=True)` opts `http://` calls in to h2c.
 - [x] Outgoing calls on the other server loops (ADR-0006, step 4 of 4): `serve_cancellable`, the H1-only multi-worker loop, streaming, and the steps for `CancelHandler`/`WithCancel`/`WithRaises`.
-- [ ] PostgreSQL `LISTEN/NOTIFY` and `COPY` (ADR-0011): `PgListener` with `listen`, `wait` and reconnecting by itself, `db.notify`, `copy_in`/`copy_out` and their streaming forms, text and CSV formats.
+- [x] PostgreSQL `LISTEN/NOTIFY` and `COPY` (ADR-0011): `PgListener` with `listen`, `wait` and reconnecting by itself, `db.notify`, `copy_in`/`copy_out` and their streaming forms, text and CSV formats. A million rows: `copy_in` 1.0 s against 3.1 s for 1,000-row `INSERT`s, `copy_out` 0.16 s (PostgreSQL 17, macOS arm64). Also fixed: a pooled connection given back after its pool's last handle was gone used the freed pool.
 - [ ] Spike: add MAX to the pixi env and check what MAX 26.7 lets Mojo do to load and run a model, on macOS arm64 and the RTX 5070 (ADR-0012).
 - [ ] `dodo.ai`: load a model once, a batching queue shared by the workers, CPU fallback or a clear 503 (design §5).
 - [ ] `dodo.gpu`: a `DeviceContext` per worker, pooled device buffers, completion polled from the loop.
