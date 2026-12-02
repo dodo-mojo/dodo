@@ -21,7 +21,7 @@ from dodo.runtime import Pool
 from dodo.runtime._libc_time import monotonic_now_ms
 from dodo.runtime._thread import ThreadHandle, _OpaquePtr, _null_ptr
 from dodo.runtime.scheduler_stats import store_stop_flag
-from dodo.tcp import TcpStream
+from dodo.tcp import TcpListener, TcpStream
 from dodo.testing import fork_server, kill_forked_server
 from dodo.tls import TlsConfig
 from dodo.utils import exit, fork, usleep
@@ -241,6 +241,61 @@ def _port(url: String) raises -> Int:
 # ── Tests ───────────────────────────────────────────────────────────────────
 
 
+# ── A stand-in backend that sees whether a call is cancelled ───────────────
+
+
+struct _Watcher(Movable):
+    """Stands in for the backend: takes the front's call and never
+    answers it, so the test can see whether the front hangs up."""
+
+    var listener: TcpListener
+
+    def __init__(out self) raises:
+        self.listener = TcpListener.bind(SocketAddr.localhost(0))
+        self.listener._socket.set_nonblocking(True)
+
+    def base(self) -> String:
+        var port = Int(self.listener.local_addr().port)
+        return String("http://127.0.0.1:", port)
+
+    def take_call(self) raises -> TcpStream:
+        """The front's call. Raises when none comes within 3 s."""
+        var deadline = monotonic_now_ms() + 3_000
+        while monotonic_now_ms() < deadline:
+            try:
+                var call = self.listener.accept()
+                call._socket.set_nonblocking(False)
+                return call^
+            except:
+                usleep(5_000)
+        raise Error("the front made no call")
+
+
+def _hung_up(mut call: TcpStream, within_ms: Int) raises -> Bool:
+    """Whether the front closes ``call`` within ``within_ms``, reading
+    its request on the way."""
+    call.set_recv_timeout(within_ms)
+    var buf = List[UInt8](length=4096, fill=0)
+    var start = monotonic_now_ms()
+    try:
+        while call.read(buf.unsafe_ptr(), 4096) > 0:
+            pass
+        return True
+    except:
+        # A reset is a hang-up too; the timeout is not.
+        return monotonic_now_ms() - start < within_ms
+
+
+def _fork_watched_front(
+    watcher: _Watcher, config: ServerConfig
+) raises -> List[Int]:
+    """Fork a front whose calls go to ``watcher``: its pid and port."""
+    var front = HttpServer.bind(SocketAddr.localhost(0), config.copy())
+    var port = Int(front.local_addr().port)
+    var pid = fork_server(front^, _front(watcher.base()))
+    return [pid, port]
+
+
 def test_two_rounds_of_calls_on_the_loop() raises:
     var servers = _Servers()
     var body: String
@@ -295,6 +350,37 @@ def test_a_client_that_leaves_does_not_hurt_the_worker() raises:
     finally:
         servers.stop()
     assert_equal(after, "A:/a?t=tok|B")
+
+
+def test_a_client_that_leaves_cancels_its_calls() raises:
+    var watcher = _Watcher()
+    var front = _fork_watched_front(watcher, ServerConfig())
+    var hung_up: Bool
+    try:
+        var parked = _send_raw(front[1], "/slow")
+        var call = watcher.take_call()
+        parked.close()
+        hung_up = _hung_up(call, 1_000)
+    finally:
+        kill_forked_server(front[0])
+    assert_true(hung_up)
+
+
+def test_the_handler_deadline_cancels_the_calls() raises:
+    var watcher = _Watcher()
+    var config = ServerConfig(handler_timeout_ms=200)
+    var front = _fork_watched_front(watcher, config)
+    var hung_up: Bool
+    var reply: String
+    try:
+        var parked = _send_raw(front[1], "/slow")
+        var call = watcher.take_call()
+        hung_up = _hung_up(call, 1_000)
+        reply = _read_all(parked)
+    finally:
+        kill_forked_server(front[0])
+    assert_true(hung_up)
+    assert_true(reply.startswith("HTTP/1.1 503"), reply)
 
 
 def test_two_rounds_of_calls_on_an_http2_stream() raises:

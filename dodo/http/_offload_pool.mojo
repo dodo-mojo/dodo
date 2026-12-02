@@ -48,8 +48,17 @@ from dodo.runtime._thread import ThreadHandle, _OpaquePtr, num_cpus
 from dodo.runtime.pool import Pool
 from dodo.runtime.scheduler_stats import write_wake
 
+from .calls import Calls
 from .cancel import CancelCell, CancelReason
 from .handler import CancelHandler, Handler
+from ._loop_calls.task import (
+    CallTask,
+    StepAnswer,
+    first_step,
+    next_step,
+    task_new,
+    wants_calls,
+)
 from .request import Request
 from .response import Response
 
@@ -450,6 +459,16 @@ def _offload_serve_thunk[
     return Pool[H].get_ptr(addr)[].serve(req).lower()
 
 
+def _first_step_thunk[
+    H: Handler
+](addr: Int, req: Request, mut calls: Calls) -> StepAnswer:
+    return first_step(Pool[H].get_ptr(addr)[], req, calls)
+
+
+def _next_step_thunk[H: Handler](addr: Int, mut task: CallTask) -> StepAnswer:
+    return next_step(Pool[H].get_ptr(addr)[], task)
+
+
 def _drop_handler_copy[H: Handler](addr: Int):
     Pool[H].free(addr)
 
@@ -566,20 +585,29 @@ def offload_submit(
 struct OffloadCall(Movable):
     """A request and its own copy of the handler to run it on, not yet
     queued. A streaming front builds one with ``StreamConn.offload``; the
-    loop queues it with :func:`offload_submit_call`, or runs it in place
-    where there is no pool. Dropping it frees the handler copy."""
+    loop queues it with :func:`offload_submit_call`, runs its calls on
+    the worker's loop when ``on_loop`` is set, or runs it in place where
+    there is no pool. Dropping it frees the handler copy."""
 
     var req: Request
     var handler_addr: Int
     var serve: def(Int, Request) raises thin -> Response
+    var first: def(Int, Request, mut Calls) thin -> StepAnswer
+    var next: def(Int, mut CallTask) thin -> StepAnswer
     var drop_handler: def(Int) thin -> None
+    var on_loop: Bool
+    """The handler serves the request in steps and does not mark it
+    ``blocking``: its calls run on the worker's loop (ADR-0006)."""
 
     def __init__[
         H: Handler & Copyable
     ](out self, handler: H, var req: Request) raises:
+        self.on_loop = _runs_on_loop(handler, req)
         var copy = handler.copy()
         self.handler_addr = Pool[H].alloc_move(copy^)
         self.serve = _offload_serve_thunk[H]
+        self.first = _first_step_thunk[H]
+        self.next = _next_step_thunk[H]
         self.drop_handler = _drop_handler_copy[H]
         self.req = req^
 
@@ -598,6 +626,18 @@ struct OffloadCall(Movable):
             0,
         )
 
+    def start(self, mut calls: Calls) -> StepAnswer:
+        """Run the handler's ``start`` on this call's request."""
+        return self.first(self.handler_addr, self.req, calls)
+
+    def into_loop_call(
+        deinit self, var calls: Calls, fd: Int
+    ) raises -> LoopCall:
+        """The request parked with the calls ``start`` asked for, and the
+        handler copy that runs its ``finish``."""
+        var task = task_new(CallTask(self.req^, calls^, fd, 0))
+        return LoopCall(task, self.handler_addr, self.next, self.drop_handler)
+
     def run_here(mut self) -> Response:
         """Run the handler on this thread. A handler error becomes its
         mapped status, as on the pool."""
@@ -608,6 +648,50 @@ struct OffloadCall(Movable):
             log_handler_error(request_id, String(e))
             var mapped = map_handler_error(String(e), self.req.expose_errors)
             return Response(status=mapped.status, reason=mapped.reason)
+
+
+struct LoopCall(Movable):
+    """A request from :meth:`OffloadCall.into_loop_call` whose calls run
+    on the worker's loop: its ``CallTask`` and the handler copy that runs
+    each ``finish``. Dropping it frees the handler copy, not the task."""
+
+    var task: Int
+    var handler_addr: Int
+    var next: def(Int, mut CallTask) thin -> StepAnswer
+    var drop_handler: def(Int) thin -> None
+
+    def __init__(
+        out self,
+        task: Int,
+        handler_addr: Int,
+        next: def(Int, mut CallTask) thin -> StepAnswer,
+        drop_handler: def(Int) thin -> None,
+    ):
+        self.task = task
+        self.handler_addr = handler_addr
+        self.next = next
+        self.drop_handler = drop_handler
+
+    def __deinit__(deinit self):
+        self.drop_handler(self.handler_addr)
+
+    def step(self, mut task: CallTask) -> StepAnswer:
+        """The round's replies are in: run the handler's ``finish``."""
+        return self.next(self.handler_addr, task)
+
+
+def _runs_on_loop[H: Handler](ref handler: H, req: Request) -> Bool:
+    """Whether ``req`` runs its calls on the loop: ``handler`` serves it
+    in steps and does not send it to the pool. A ``blocking`` that raises
+    counts as no."""
+    if not wants_calls(handler, req):
+        return False
+    if not handler.may_block():
+        return True
+    try:
+        return not handler.blocking(req)
+    except:
+        return True
 
 
 def offload_submit_call(
@@ -688,6 +772,8 @@ def offload_outstanding(port_addr: Int) -> Int:
 def offload_cancel_all(port_addr: Int, reason: Int):
     """Flip the cancel cell of every job still out. Queued ones are then
     skipped; running ones see the reason through ``req.cancel``."""
+    if port_addr == 0:
+        return
     var port = Pool[OffloadPort].get_ptr(port_addr)
     for i in range(len(port[].live)):
         offload_cancel(port[].live[i], reason)

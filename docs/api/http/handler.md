@@ -265,6 +265,30 @@ def may_block(self) -> Bool
 def blocking(self, req: Request) raises -> Bool
 ```
 
+#### `WithCancel.may_call`
+
+```mojo
+def may_call(self) -> Bool
+```
+
+#### `WithCancel.calling`
+
+```mojo
+def calling(self, req: Request) raises -> Bool
+```
+
+#### `WithCancel.start`
+
+```mojo
+def start(self, req: Request, mut calls: Calls) raises -> Optional[ResponseImpl]
+```
+
+#### `WithCancel.finish`
+
+```mojo
+def finish(self, req: Request, mut calls: Calls) raises -> Optional[ResponseImpl]
+```
+
 ### `WithRaises`
 
 ```mojo
@@ -701,6 +725,41 @@ def blocking(self, req: Request) raises -> Bool
 ```
 
 Whether ``req`` runs on the offload pool; see :meth:`Handler.blocking`. An offloaded request reaches ``serve`` on a pool thread, with ``cancel`` bound to the job, so it sees ``TIMEOUT`` and ``PEER_CLOSED`` while it runs. ``False`` by default.
+
+#### `CancelHandler.may_call`
+
+```mojo
+def may_call(self) -> Bool
+```
+
+Whether any request may make outgoing calls on the loop; see :meth:`Handler.may_call`. ``False`` by default.
+
+#### `CancelHandler.calling`
+
+```mojo
+def calling(self, req: Request) raises -> Bool
+```
+
+Whether ``req`` is served in steps; see :meth:`Handler.calling`. ``False`` by default.
+
+#### `CancelHandler.start`
+
+```mojo
+def start(self, req: Request, mut calls: Calls) raises -> Optional[ResponseImpl]
+```
+
+The first step of a request that :meth:`calling` said yes to; see :meth:`Handler.start`. The steps take no ``Cancel``: when the request is cancelled, the loop cancels its calls and ``finish`` never runs.
+
+The default serves the request at once, with a ``Cancel`` that
+never flips.
+
+#### `CancelHandler.finish`
+
+```mojo
+def finish(self, req: Request, mut calls: Calls) raises -> Optional[ResponseImpl]
+```
+
+The step after each round of calls; see :meth:`Handler.finish`. The default raises, since a handler that makes no calls never returns ``None`` from :meth:`start`.
 
 ## Functions
 

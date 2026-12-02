@@ -84,7 +84,7 @@ from .cancel import Cancel, CancelCell, CancelReason
 from .handler import Handler
 from .request import Request
 from .response import Response
-from ._offload_pool import OffloadCall, offload_cancel
+from ._offload_pool import OffloadCall
 from ._server.write import frame_h1_stream_head_into
 from dodo.net import NetworkError
 from dodo.net._libc import _recv, _send, _strerror, MSG_NOSIGNAL
@@ -113,7 +113,8 @@ struct _OffloadSlot(Movable):
     job still on the pool, or the answer waiting for its turn."""
 
     var job: Int
-    """The pool job, or 0 once the answer is in."""
+    """The pool job, or the call task of a request whose calls run on
+    the loop, or 0 once the answer is in."""
     var resp: Optional[Response]
 
     def __init__(out self, job: Int):
@@ -283,7 +284,12 @@ struct StreamConn(Movable):
         ``Offload``): the front calls ``conn.offload(stack, req)`` and
         returns. The job runs on its own copy of ``stack``; this
         connection gets no ``on_writable`` edges meanwhile, and its
-        ``StreamHandler.on_offload_done`` receives the response. A full
+        ``StreamHandler.on_offload_done`` receives the response.
+
+        A request the stack serves in steps (``stack.calling(req)``, it
+        reaches an ``OnLoop``) is offloaded the same way. Its ``start``
+        and ``finish`` run on the worker, its calls on the worker's loop
+        (ADR-0006), and the answer comes to ``on_offload_done`` too. A full
         queue or ``handler_timeout_ms`` answers 503, a handler error its
         mapped status. The job's ``req.cancel`` flips to ``PEER_CLOSED``
         when the client leaves and to ``TIMEOUT`` at the deadline.
@@ -328,13 +334,18 @@ struct StreamConn(Movable):
         var slot = self._offload_slots.pop(0)
         return slot.resp.take()
 
-    def _offload_cancel_all(mut self, reason: Int):
-        """Cancel every job still on the pool and forget the requests:
-        nobody is left to answer."""
+    def _offload_waiting(self) -> List[Int]:
+        """Every job or call task this connection still waits for."""
+        var out = List[Int]()
         for i in range(len(self._offload_slots)):
             var job = self._offload_slots[i].job
             if job != 0:
-                offload_cancel(job, reason)
+                out.append(job)
+        return out^
+
+    def _offload_forget(mut self):
+        """Forget every offloaded request: nobody is left to answer. The
+        loop has stopped what still runs."""
         self._offload_slots.clear()
         self._offload_calls.clear()
 

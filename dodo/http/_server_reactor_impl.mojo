@@ -32,7 +32,6 @@ from ._server_reactor_epoll import (
     _conn_ptr_from_int,
     _apply_step,
     _cleanup_conn,
-    _accept_loop,
     _accept_loop_fd,
     run_reactor_loop_shared,
     run_reactor_loop_cancel,

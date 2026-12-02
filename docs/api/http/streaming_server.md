@@ -193,7 +193,12 @@ For a request the stack marks ``blocking`` (it reaches an
 ``Offload``): the front calls ``conn.offload(stack, req)`` and
 returns. The job runs on its own copy of ``stack``; this
 connection gets no ``on_writable`` edges meanwhile, and its
-``StreamHandler.on_offload_done`` receives the response. A full
+``StreamHandler.on_offload_done`` receives the response.
+
+A request the stack serves in steps (``stack.calling(req)``, it
+reaches an ``OnLoop``) is offloaded the same way. Its ``start``
+and ``finish`` run on the worker, its calls on the worker's loop
+(ADR-0006), and the answer comes to ``on_offload_done`` too. A full
 queue or ``handler_timeout_ms`` answers 503, a handler error its
 mapped status. The job's ``req.cancel`` flips to ``PEER_CLOSED``
 when the client leaves and to ``TIMEOUT`` at the deadline.

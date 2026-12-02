@@ -554,6 +554,38 @@ trait CancelHandler(Deinitable, Movable):
         ``False`` by default."""
         return False
 
+    def may_call(self) -> Bool:
+        """Whether any request may make outgoing calls on the loop; see
+        :meth:`Handler.may_call`. ``False`` by default."""
+        return False
+
+    def calling(self, req: Request) raises -> Bool:
+        """Whether ``req`` is served in steps; see :meth:`Handler.calling`.
+        ``False`` by default."""
+        return False
+
+    def start(
+        self, req: Request, mut calls: Calls
+    ) raises -> Optional[Response]:
+        """The first step of a request that :meth:`calling` said yes to;
+        see :meth:`Handler.start`. The steps take no ``Cancel``: when the
+        request is cancelled, the loop cancels its calls and ``finish``
+        never runs.
+
+        The default serves the request at once, with a ``Cancel`` that
+        never flips.
+        """
+        return self.serve(req, Cancel.never())
+
+    def finish(
+        self, req: Request, mut calls: Calls
+    ) raises -> Optional[Response]:
+        """The step after each round of calls; see :meth:`Handler.finish`.
+        The default raises, since a handler that makes no calls never
+        returns ``None`` from :meth:`start`.
+        """
+        raise Error("finish called on a handler that makes no calls")
+
 
 @fieldwise_init
 struct WithCancel[H: Handler & Copyable](CancelHandler, Copyable):
@@ -621,6 +653,22 @@ struct WithCancel[H: Handler & Copyable](CancelHandler, Copyable):
 
     def blocking(self, req: Request) raises -> Bool:
         return self.inner.blocking(req)
+
+    def may_call(self) -> Bool:
+        return self.inner.may_call()
+
+    def calling(self, req: Request) raises -> Bool:
+        return self.inner.calling(req)
+
+    def start(
+        self, req: Request, mut calls: Calls
+    ) raises -> Optional[Response]:
+        return self.inner.start(req, calls)
+
+    def finish(
+        self, req: Request, mut calls: Calls
+    ) raises -> Optional[Response]:
+        return self.inner.finish(req, calls)
 
 
 # ── WithRaises: HandlerInfallible -> Handler adapter ─────────────────────────
