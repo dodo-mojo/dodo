@@ -7,12 +7,14 @@ TLS failures into `DbError.io`, so a driver deals with one error type.
 from std.collections import Optional
 from std.memory import Pointer
 
+from ..runtime._libc_time import monotonic_now_ms
 from ..tcp import TcpStream
 from ..tls import TlsConfig, TlsStream
 from .error import DbError
 
 
 comptime _MIN_READ = 16 * 1024
+comptime _TIMED_OUT = "read timed out"
 
 
 struct DbStream(Movable):
@@ -110,14 +112,43 @@ struct DbStream(Movable):
             return
         self._compact()
         while self._end - self._start < need:
-            var room = len(self._buf) - self._end
-            if room < _MIN_READ // 4:
-                self._grow()
-                room = len(self._buf) - self._end
-            var n = self._read_some(room)
-            if n == 0:
-                raise DbError.io(self.database, "server closed the connection")
-            self._end += n
+            self._read_more()
+
+    def fill_by(mut self, need: Int, deadline_ms: Int) raises DbError -> Bool:
+        """Like `fill`, but gives up at `deadline_ms` (monotonic) and
+        returns False. It reads at least once, so a deadline already past
+        still takes what has arrived. Bytes that came in time stay buffered
+        for the next call. Leaves the socket timeout of its last read set.
+        """
+        if self._end - self._start >= need:
+            return True
+        self._compact()
+        var tried = False
+        while self._end - self._start < need:
+            var left = deadline_ms - monotonic_now_ms()
+            if left <= 0 and tried:
+                return False
+            tried = True
+            # The socket timeout counts per read, so it is set again before
+            # each one: bytes that trickle in must not stretch the wait.
+            self.set_timeout(max(left, 1))
+            try:
+                self._read_more()
+            except e:
+                if e.kind == DbError.IO and e.message == _TIMED_OUT:
+                    return False
+                raise e^
+        return True
+
+    def _read_more(mut self) raises DbError:
+        var room = len(self._buf) - self._end
+        if room < _MIN_READ // 4:
+            self._grow()
+            room = len(self._buf) - self._end
+        var n = self._read_some(room)
+        if n == 0:
+            raise DbError.io(self.database, "server closed the connection")
+        self._end += n
 
     def _grow(mut self):
         """Double the buffer once the bytes read so far fill it.
@@ -139,6 +170,9 @@ struct DbStream(Movable):
                 return self._tls.value().read(dest, room)
             return self._tcp.value().read(dest, room)
         except e:
+            # TcpStream and TlsStream raise `Timeout: recv` for SO_RCVTIMEO.
+            if String(e).startswith("Timeout"):
+                raise DbError.io(self.database, _TIMED_OUT)
             raise DbError.io(self.database, String("read failed: ", e))
 
     def _compact(mut self):

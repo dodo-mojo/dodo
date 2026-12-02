@@ -7,7 +7,7 @@ from std.tempfile import mkdtemp
 from std.testing import assert_equal, assert_false, assert_true
 
 from dodo.db import DbError, Param, PoolOptions
-from dodo.db.sqlite import Sqlite, SqliteConfig
+from dodo.db.sqlite import Sqlite, SqliteConfig, SqliteTransaction
 
 
 @fieldwise_init
@@ -250,6 +250,25 @@ def abandon_transaction(db: Sqlite) raises:
     )
 
 
+def transaction_without_its_handle() raises -> SqliteTransaction:
+    """A transaction whose `Sqlite` handle is gone once this returns."""
+    var db = Sqlite("sqlite://:memory:")
+    return db.transaction()
+
+
+def test_a_transaction_can_outlive_its_handle() raises:
+    # Ending it gives the connection back to a pool nothing else holds.
+    # That once unlocked the pool's lock after freeing it: macOS shrugged it
+    # off, but on Linux the heap broke and the next open crashed.
+    var tx = transaction_without_its_handle()
+    _ = tx.execute_script("create table t (id integer primary key)")
+    tx.commit()
+    _ = tx^
+    var db = Sqlite("sqlite://:memory:")
+    _ = db.execute_script("create table u (id integer primary key)")
+    assert_equal(len(db.query("select id from u")), 0)
+
+
 def test_file_settings() raises:
     var file = TempDb()
     var db = Sqlite(file.url())
@@ -367,9 +386,10 @@ def main() raises:
     test_errors()
     test_constraints()
     test_transactions()
+    test_a_transaction_can_outlive_its_handle()
     test_file_settings()
     test_busy_writer()
     test_pool()
     test_urls()
     test_cant_open()
-    print("test_sqlite: 11 passed")
+    print("test_sqlite: 12 passed")

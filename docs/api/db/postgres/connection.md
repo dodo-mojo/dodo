@@ -2,6 +2,16 @@
 
 One blocking connection to PostgreSQL or CockroachDB.
 
+## Aliases
+
+### `COPY_FLUSH_BYTES`
+
+```mojo
+comptime COPY_FLUSH_BYTES = 65536
+```
+
+`copy_in` sends what it was given in CopyData messages of this size.
+
 ## Structs
 
 ### `PgConfig`
@@ -71,6 +81,8 @@ A session with the server. Not safe to share between threads; a `Postgres` pool 
 Fields:
 
 - `server_version` (`String`)
+- `keep_notifications` (`Bool`): Queue the notifications that arrive, for a `PgListener`. Pooled connections never listen, so they drop them.
+- `notifications` (`Deque[PgNotification]`)
 
 Implemented traits: `AnyType`, `Connection`, `Deinitable`, `Movable`
 
@@ -81,7 +93,7 @@ Aliases:
 #### `PgConnection.__init__`
 
 ```mojo
-def __init__(out self, var stream: DbStream)
+def __init__(out self, var stream: DbStream, timeout_ms: Int)
 ```
 
 #### `PgConnection.open`
@@ -114,6 +126,52 @@ def execute_script(mut self, sql: String) raises -> Int
 
 Run several `;`-separated statements without parameters, as one implicit transaction. Returns the last statement's row count.
 
+#### `PgConnection.copy_in`
+
+```mojo
+def copy_in(mut self, sql: String, data: Span[UInt8]) raises -> Int
+```
+
+Run `COPY ... FROM STDIN` with `data` in the format the SQL names (text or CSV); return the number of rows copied.
+
+#### `PgConnection.copy_out`
+
+```mojo
+def copy_out(mut self, sql: String) raises -> List[UInt8]
+```
+
+Run `COPY ... TO STDOUT`; return everything it wrote.
+
+#### `PgConnection.copy_in_start`
+
+```mojo
+def copy_in_start(mut self, sql: String) raises -> PgCopyIn[origin_of(self)]
+```
+
+Start `COPY ... FROM STDIN`; stream the data through the result.
+
+#### `PgConnection.copy_out_start`
+
+```mojo
+def copy_out_start(mut self, sql: String) raises -> PgCopyOut[origin_of(self)]
+```
+
+Start `COPY ... TO STDOUT`; read it in chunks from the result.
+
+#### `PgConnection.next_notification`
+
+```mojo
+def next_notification(mut self, timeout_ms: Int) raises -> Optional[PgNotification]
+```
+
+The next notification, waiting at most `timeout_ms`; None when none came. Needs `keep_notifications`.
+
+#### `PgConnection.copy_running`
+
+```mojo
+def copy_running(self) -> Bool
+```
+
 #### `PgConnection.in_transaction`
 
 ```mojo
@@ -143,3 +201,13 @@ def reset(mut self) -> Bool
 ```mojo
 def close(mut self)
 ```
+
+## Functions
+
+### `pop_notification`
+
+```mojo
+def pop_notification(mut queue: Deque[PgNotification]) -> Optional[PgNotification]
+```
+
+The oldest notification in `queue`, or None.

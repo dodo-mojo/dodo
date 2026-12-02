@@ -61,6 +61,42 @@ def execute_script(self, sql: String) raises -> Int
 
 Run `;`-separated statements without parameters (schema setup).
 
+#### `Postgres.notify`
+
+```mojo
+def notify(self, channel: String, payload: String = "") raises
+```
+
+Send `payload` to every session listening on `channel`. Inside a transaction it goes out on commit, so use `tx.notify` there.
+
+#### `Postgres.listener`
+
+```mojo
+def listener(self) raises -> PgListener
+```
+
+A listener on a connection of its own, outside the pool.
+
+#### `Postgres.copy_in`
+
+```mojo
+def copy_in(self, sql: String, data: Span[UInt8]) raises -> Int
+```
+
+Run `COPY ... FROM STDIN` with `data` in the format the SQL names (text or CSV); return the number of rows copied. A bad row copies nothing and raises the server's error.
+
+```mojo
+def copy_in(self, sql: String, text: String) raises -> Int
+```
+
+#### `Postgres.copy_out`
+
+```mojo
+def copy_out(self, sql: String) raises -> List[UInt8]
+```
+
+Run `COPY ... TO STDOUT`; return everything it wrote.
+
 #### `Postgres.transaction`
 
 ```mojo
@@ -136,6 +172,42 @@ def execute_script(mut self, sql: String) raises -> Int
 ```
 
 Run `;`-separated statements without parameters, inside the transaction.
+
+#### `PgTransaction.notify`
+
+```mojo
+def notify(mut self, channel: String, payload: String = "") raises
+```
+
+Like `Postgres.notify`; sent when the transaction commits.
+
+#### `PgTransaction.copy_in`
+
+```mojo
+def copy_in(mut self, sql: String, data: Span[UInt8]) raises -> Int
+```
+
+```mojo
+def copy_in(mut self, sql: String, text: String) raises -> Int
+```
+
+#### `PgTransaction.copy_in_start`
+
+```mojo
+def copy_in_start(mut self, sql: String) raises -> PgCopyIn[origin_of(self._conn._conn)]
+```
+
+#### `PgTransaction.copy_out`
+
+```mojo
+def copy_out(mut self, sql: String) raises -> List[UInt8]
+```
+
+#### `PgTransaction.copy_out_start`
+
+```mojo
+def copy_out_start(mut self, sql: String) raises -> PgCopyOut[origin_of(self._conn._conn)]
+```
 
 #### `PgTransaction.commit`
 

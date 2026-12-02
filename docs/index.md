@@ -69,6 +69,8 @@ Every relative link below is a file of these docs. `tools/save_docs.py dodo` wri
 - [`dodo.db.postgres`](api/db/postgres/index.md): PostgreSQL and CockroachDB, over the PostgreSQL wire protocol v3.
 - [`dodo.db.postgres.client`](api/db/postgres/client.md): The PostgreSQL pool most code uses, and transactions on it.
 - [`dodo.db.postgres.connection`](api/db/postgres/connection.md): One blocking connection to PostgreSQL or CockroachDB.
+- [`dodo.db.postgres.copy`](api/db/postgres/copy.md): Streaming COPY: rows in and out in chunks, so neither side holds them all in memory. See ADR-0011.
+- [`dodo.db.postgres.listener`](api/db/postgres/listener.md): LISTEN/NOTIFY: wake up when another session commits a `NOTIFY`.
 - [`dodo.db.postgres.protocol`](api/db/postgres/protocol.md): PostgreSQL frontend/backend protocol v3, sans I/O.
 - [`dodo.db.redis`](api/db/redis/index.md): Redis and Valkey, over RESP2.
 - [`dodo.db.redis.client`](api/db/redis/client.md): The Redis pool most code uses, with typed helpers for common commands.

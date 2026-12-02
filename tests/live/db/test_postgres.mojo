@@ -9,7 +9,8 @@ from std.os import getenv
 from std.testing import assert_equal, assert_false, assert_true
 
 from dodo.db import DbError, Param, PoolOptions
-from dodo.db.postgres import Postgres
+from dodo.db.postgres import PgEvent, PgListener, Postgres
+from dodo.runtime._libc_time import monotonic_now_ms
 
 
 def postgres_url() -> String:
@@ -307,12 +308,314 @@ def check_tls_modes() raises:
     )
 
 
+# ── LISTEN/NOTIFY ───────────────────────────────────────────────────────────
+
+
+def expect_event(event: PgEvent, kind: Int, payload: String = "") raises:
+    assert_equal(event.kind, kind, String(event))
+    assert_equal(event.payload, payload, String(event))
+
+
+def check_notifications(db: Postgres) raises:
+    var listener = db.listener()
+    listener.listen("dodo jobs")
+    listener.listen('odd "name" 🦤')
+    db.notify("dodo jobs", "one")
+    var event = listener.wait(5_000)
+    expect_event(event, PgEvent.NOTIFICATION, "one")
+    assert_equal(event.channel, "dodo jobs")
+    assert_true(event.sender_pid > 0)
+    db.notify('odd "name" 🦤', "two")
+    var odd = listener.wait(5_000)
+    expect_event(odd, PgEvent.NOTIFICATION, "two")
+    assert_equal(odd.channel, 'odd "name" 🦤')
+
+    # Sent on commit only, and duplicates in one transaction once.
+    var tx = db.transaction()
+    tx.notify("dodo jobs", "same")
+    tx.notify("dodo jobs", "same")
+    tx.notify("dodo jobs", "other")
+    expect_event(listener.wait(300), PgEvent.TIMEOUT)
+    tx.commit()
+    expect_event(listener.wait(5_000), PgEvent.NOTIFICATION, "same")
+    expect_event(listener.wait(5_000), PgEvent.NOTIFICATION, "other")
+    expect_event(listener.wait(300), PgEvent.TIMEOUT)
+
+    var rolled_back = db.transaction()
+    rolled_back.notify("dodo jobs", "never")
+    rolled_back.rollback()
+    expect_event(listener.wait(300), PgEvent.TIMEOUT)
+
+    listener.unlisten("dodo jobs")
+    db.notify("dodo jobs", "unheard")
+    db.notify('odd "name" 🦤', "heard")
+    expect_event(listener.wait(5_000), PgEvent.NOTIFICATION, "heard")
+    listener.unlisten_all()
+    db.notify('odd "name" 🦤', "unheard")
+    expect_event(listener.wait(300), PgEvent.TIMEOUT)
+
+    var longest = String()
+    for _ in range(7999):
+        longest += "x"
+    listener.listen("big")
+    db.notify("big", longest)
+    var big = listener.wait(5_000)
+    assert_equal(big.payload.byte_length(), 7999)
+    var failed = False
+    try:
+        db.notify("big", longest + "x")
+    except e:
+        failed = True
+        assert_equal(e.kind, DbError.USAGE)
+    assert_true(failed, "an 8000-byte payload should be refused")
+    listener.close()
+
+
+def check_listener_reconnects(db: Postgres) raises:
+    var listener = PgListener(
+        "postgres://dodo:dodo-test@127.0.0.1:45432/dodo?application_name=dodo-listener"
+    )
+    listener.listen("dodo jobs")
+    var pids = db.query(
+        "select pid from pg_stat_activity where application_name = $1",
+        "dodo-listener",
+    )
+    assert_equal(len(pids), 1)
+    _ = db.query("select pg_terminate_backend($1)", pids[0].int("pid"))
+    var started = monotonic_now_ms()
+    expect_event(listener.wait(5_000), PgEvent.RECONNECTED)
+    print("    reconnected in", monotonic_now_ms() - started, "ms")
+    db.notify("dodo jobs", "after")
+    expect_event(listener.wait(5_000), PgEvent.NOTIFICATION, "after")
+    listener.close()
+
+
+def check_listen_unsupported(db: Postgres) raises:
+    """CockroachDB has no LISTEN: the server's error comes back."""
+    var listener = db.listener()
+    var failed = False
+    try:
+        listener.listen("jobs")
+    except e:
+        failed = True
+        assert_equal(e.kind, DbError.SERVER)
+    assert_true(failed, "cockroach should refuse LISTEN")
+
+
+# ── COPY ────────────────────────────────────────────────────────────────────
+
+
+def setup_copy(db: Postgres) raises:
+    _ = db.execute_script(
+        "drop table if exists dodo_prices; create table dodo_prices (id int8"
+        " primary key, symbol text not null, close float8, note text)"
+    )
+
+
+def check_copy_text_and_csv(db: Postgres) raises:
+    setup_copy(db)
+    var text = String(
+        "1\tADA\t9.5\t\\N\n",
+        "2\tBOB\t-1.25\ttab\\there\n",
+    )
+    assert_equal(db.copy_in("copy dodo_prices from stdin", text), 2)
+    var csv = String(
+        '3,CSV,1.5,"comma, quote "" and\nnewline"\n',
+        "4,NUL,,\n",
+    )
+    assert_equal(
+        db.copy_in("copy dodo_prices from stdin with (format csv)", csv), 2
+    )
+    var rows = db.query("select * from dodo_prices order by id")
+    assert_equal(len(rows), 4)
+    assert_true(rows[0].is_null("note"))
+    assert_equal(rows[1].string("note"), "tab\there")
+    assert_equal(rows[2].string("note"), 'comma, quote " and\nnewline')
+    assert_true(rows[3].is_null("close"))
+    var out = db.copy_out(
+        "copy (select * from dodo_prices order by id) to stdout with (format"
+        " csv)"
+    )
+    assert_equal(
+        String(from_utf8_lossy=Span(out)),
+        String(
+            "1,ADA,9.5,\n",
+            "2,BOB,-1.25,tab\there\n",
+            '3,CSV,1.5,"comma, quote "" and\nnewline"\n',
+            "4,NUL,,\n",
+        ),
+    )
+
+
+def check_copy_failures(url: String) raises:
+    var single = Postgres(url, pool_of(1))
+    setup_copy(single)
+    var failed = False
+    try:
+        _ = single.copy_in(
+            "copy dodo_prices from stdin", "1\tA\t1\t\\N\nx\tB\t2\t\\N\n"
+        )
+    except e:
+        failed = True
+        assert_equal(e.kind, DbError.SERVER)
+        assert_equal(e.code, "22P02")
+    assert_true(failed, "a bad row should fail the copy")
+    # Nothing was kept, and the one connection is still good.
+    assert_equal(
+        single.query("select count(*) as c from dodo_prices")[0].int("c"), 0
+    )
+    assert_equal(single.open_count(), 1)
+
+    var conn = single.connection()
+    var copy = conn.conn().copy_in_start("copy dodo_prices from stdin")
+    copy.write("5\tE\t5\t\\N\n")
+    copy.abort("changed my mind")
+    _ = copy^
+    _ = conn^
+    assert_equal(
+        single.query("select count(*) as c from dodo_prices")[0].int("c"), 0
+    )
+
+    failed = False
+    try:
+        _ = single.copy_in("copy no_such_table from stdin", "1\n")
+    except e:
+        failed = True
+        assert_equal(e.code, "42P01")
+    assert_true(failed, "a missing table should fail")
+    failed = False
+    try:
+        _ = single.copy_out("copy dodo_prices from stdin")
+    except e:
+        failed = True
+        assert_equal(e.kind, DbError.USAGE)
+    assert_true(failed, "copy_out of a COPY FROM should fail")
+    failed = False
+    try:
+        _ = single.execute_script("copy dodo_prices to stdout")
+    except e:
+        failed = True
+        assert_equal(e.kind, DbError.USAGE)
+    assert_true(failed, "COPY TO STDOUT through execute_script should fail")
+    assert_equal(single.query("select 1 as one")[0].int("one"), 1)
+    assert_equal(single.open_count(), 1)
+
+
+def check_copy_in_transaction(db: Postgres) raises:
+    setup_copy(db)
+    var tx = db.transaction()
+    var copy = tx.copy_in_start("copy dodo_prices (id, symbol) from stdin")
+    copy.write("1\tA\n")
+    copy.write("2\t")
+    copy.write("B\n")
+    assert_equal(copy.finish(), 2)
+    _ = copy^
+    assert_equal(
+        String(
+            from_utf8_lossy=Span(tx.copy_out("copy dodo_prices (id) to stdout"))
+        ),
+        "1\n2\n",
+    )
+    tx.rollback()
+    assert_equal(
+        db.query("select count(*) as c from dodo_prices")[0].int("c"), 0
+    )
+
+
+def million_rows() -> String:
+    var text = String()
+    for i in range(1_000_000):
+        text += String(i, "\tS", i % 500, "\t", i, ".5\n")
+    return text^
+
+
+def check_copy_million(db: Postgres, label: String) raises:
+    setup_copy(db)
+    var text = million_rows()
+    var started = monotonic_now_ms()
+    var conn = db.connection()
+    var copy = conn.conn().copy_in_start(
+        "copy dodo_prices (id, symbol, close) from stdin"
+    )
+    var at = 0
+    var bytes = text.as_bytes()
+    while at < len(bytes):
+        var end = min(at + 10_000, len(bytes))
+        copy.write(bytes[at:end])
+        at = end
+    assert_equal(copy.finish(), 1_000_000)
+    _ = copy^
+    var copy_ms = monotonic_now_ms() - started
+
+    started = monotonic_now_ms()
+    var out = conn.conn().copy_out_start(
+        "copy dodo_prices (id, symbol, close) to stdout"
+    )
+    var back = 0
+    var chunks = 0
+    while True:
+        var chunk = out.next_chunk()
+        if not chunk:
+            break
+        back += len(chunk.value())
+        chunks += 1
+    _ = out^
+    _ = conn^
+    var out_ms = monotonic_now_ms() - started
+    assert_equal(back, len(bytes))
+    assert_equal(chunks, 1_000_000)
+
+    setup_copy(db)
+    started = monotonic_now_ms()
+    insert_in_batches(db, 1_000_000, 1_000)
+    var insert_ms = monotonic_now_ms() - started
+    assert_equal(
+        db.query("select count(*) as c from dodo_prices")[0].int("c"), 1_000_000
+    )
+    print(
+        "    ",
+        label,
+        ": 1M rows: copy_in",
+        copy_ms,
+        "ms, copy_out",
+        out_ms,
+        "ms, multi-row insert (1000 rows each)",
+        insert_ms,
+        "ms",
+    )
+
+
+def insert_in_batches(db: Postgres, rows: Int, batch: Int) raises:
+    """The same rows as one multi-row INSERT per `batch` rows, the way
+    to bulk load without COPY."""
+    var sql = String("insert into dodo_prices (id, symbol, close) values ")
+    for row in range(batch):
+        if row > 0:
+            sql += ", "
+        var first = row * 3 + 1
+        sql += String("($", first, ", $", first + 1, ", $", first + 2, ")")
+    var conn = db.connection()
+    var start = 0
+    while start < rows:
+        var params = List[Param](capacity=batch * 3)
+        for i in range(start, start + batch):
+            params.append(Param(i))
+            params.append(Param(String("S", i % 500)))
+            params.append(Param(Float64(i) + 0.5))
+        _ = conn.conn().execute(sql, params)
+        start += batch
+
+
 def test_ca() -> String:
     return getenv("DODO_TEST_CA", "build/db-certs/server.crt")
 
 
 def run_suite(label: String, url: String) raises:
     var db = Postgres(url)
+    check_copy_text_and_csv(db)
+    check_copy_failures(url)
+    check_copy_in_transaction(db)
+    check_copy_million(db, label)
     check_round_trip(db)
     check_bytes(db)
     check_one_and_first(db)
@@ -327,6 +630,9 @@ def run_suite(label: String, url: String) raises:
 
 def test_postgres() raises:
     run_suite("postgres", postgres_url())
+    var db = Postgres(postgres_url())
+    check_notifications(db)
+    check_listener_reconnects(db)
     check_bad_password()
     check_unreachable()
     check_tls_modes()
@@ -334,6 +640,7 @@ def test_postgres() raises:
 
 def test_cockroach() raises:
     run_suite("cockroach", cockroach_url())
+    check_listen_unsupported(Postgres(cockroach_url()))
 
 
 def main() raises:

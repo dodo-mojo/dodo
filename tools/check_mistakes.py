@@ -697,6 +697,118 @@ MISTAKES = [
         "",
         ["tests/http/test_loop_calls.mojo"],
     ),
+    Mistake(
+        "a notification with bytes after the payload is accepted",
+        "dodo/db/postgres/protocol.mojo",
+        '    if not r.done():\n        raise DbError.protocol(DB, "notification is longer than it says")\n',
+        "",
+    ),
+    Mistake(
+        "a quote in a channel name is not doubled",
+        "dodo/db/postgres/protocol.mojo",
+        """name.replace('"', '""')""",
+        "name",
+    ),
+    Mistake(
+        "a COPY response's column formats are not read",
+        "dodo/db/postgres/protocol.mojo",
+        "    for _ in range(columns):\n        var format = r.be(2)\n",
+        "    for _ in range(0):\n        var format = r.be(2)\n",
+    ),
+    Mistake(
+        "wait reads a message before all of it has come",
+        "dodo/db/postgres/connection.mojo",
+        "            if not self._stream.fill_by(5 + length, deadline):\n                return None\n",
+        "",
+    ),
+    Mistake(
+        "bytes that trickle in stretch a wait past its timeout",
+        "dodo/db/_stream.mojo",
+        "        var tried = False\n"
+        "        while self._end - self._start < need:\n"
+        "            var left = deadline_ms - monotonic_now_ms()\n"
+        "            if left <= 0 and tried:\n"
+        "                return False\n"
+        "            tried = True\n"
+        "            # The socket timeout counts per read, so it is set again before\n"
+        "            # each one: bytes that trickle in must not stretch the wait.\n"
+        "            self.set_timeout(max(left, 1))\n",
+        "        self.set_timeout(max(deadline_ms - monotonic_now_ms(), 1))\n"
+        "        while self._end - self._start < need:\n",
+        ["tests/db/test_pg_listen_copy.mojo"],
+    ),
+    Mistake(
+        "notifications that come with a query's result are dropped",
+        "dodo/db/postgres/connection.mojo",
+        "            if self.keep_notifications:\n",
+        "            if False:\n",
+    ),
+    Mistake(
+        "a reconnected listener does not listen again",
+        "dodo/db/postgres/listener.mojo",
+        "        for channel in self._channels:\n            _ = conn.execute_script(",
+        "        for channel in List[String]():\n            _ = conn.execute_script(",
+    ),
+    Mistake(
+        "notifications queued before a drop are lost",
+        "dodo/db/postgres/listener.mojo",
+        "            self._carried.append(queued.take())\n",
+        "            _ = queued.take()\n",
+    ),
+    Mistake(
+        "a refused password is retried forever",
+        "dodo/db/postgres/listener.mojo",
+        "    if error.kind == DbError.CONNECT:\n",
+        "    if error.kind == DbError.CONNECT or error.kind == DbError.AUTH:\n",
+    ),
+    Mistake(
+        "the backoff never stops growing",
+        "dodo/db/postgres/listener.mojo",
+        "    return min(current_ms * 2, MAX_BACKOFF_MS)\n",
+        "    return current_ms * 2\n",
+    ),
+    Mistake(
+        "reconnecting does not wait for the backoff",
+        "dodo/db/postgres/listener.mojo",
+        "            _sleep_ms(self._retry_at_ms - now)\n",
+        "",
+    ),
+    Mistake(
+        "wait ignores its timeout while the server is away",
+        "dodo/db/postgres/listener.mojo",
+        "            if self._retry_at_ms > deadline:\n",
+        "            if False:\n",
+    ),
+    Mistake(
+        "copy_in sends every write as its own message",
+        "dodo/db/postgres/connection.mojo",
+        "        if len(self._copy_pending) >= COPY_FLUSH_BYTES:\n",
+        "        if True:\n",
+    ),
+    Mistake(
+        "an error in a COPY out leaves ReadyForQuery unread",
+        "dodo/db/postgres/connection.mojo",
+        "                    var error = protocol.parse_error(message.body)\n                    _ = self._read_copy_end()\n",
+        "                    var error = protocol.parse_error(message.body)\n",
+    ),
+    Mistake(
+        "a new listener does not connect until its first call",
+        "dodo/db/postgres/listener.mojo",
+        "        self._retry_at_ms = 0\n        self._connect()\n",
+        "        self._retry_at_ms = 0\n",
+    ),
+    Mistake(
+        "a closed listener keeps working",
+        "dodo/db/postgres/listener.mojo",
+        "        if self._closed:\n",
+        "        if False:\n",
+    ),
+    Mistake(
+        "a dropped copy is not aborted",
+        "dodo/db/postgres/copy.mojo",
+        "    def __deinit__(deinit self):\n        if self._open:\n",
+        "    def __deinit__(deinit self):\n        if False:\n",
+    ),
 ]
 
 
@@ -725,6 +837,8 @@ def tests_for(file: str) -> list[str]:
         return ["tests/http/test_frontend.mojo", "tests/http/test_offload.mojo"]
     if file.startswith("dodo/runtime/"):
         return ["tests/runtime/test_stop_wake.mojo", "tests/runtime/test_scheduler.mojo", end_to_end]
+    if file.startswith("dodo/db/postgres/"):
+        return ["tests/db/test_pg_listen_copy.mojo"]
     return cli_tests
 
 

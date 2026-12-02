@@ -7,6 +7,8 @@ and hands each one to its parser:
 - `T` RowDescription, then `D` DataRow against those columns
 - `E` ErrorResponse and `N` NoticeResponse
 - `C` CommandComplete
+- `A` NotificationResponse
+- `G` CopyInResponse and `H` CopyOutResponse
 
 Every row is then read back cell by cell. A hostile server must get a
 `DbError`, never a crash.
@@ -20,8 +22,10 @@ from dodo.db.error import DbError
 from dodo.db.postgres.protocol import (
     frame_length,
     parse_command_tag,
+    parse_copy_response,
     parse_data_row,
     parse_error,
+    parse_notification,
     parse_row_description,
 )
 from dodo.db.rows import Rows
@@ -47,6 +51,10 @@ def target_messages(data: List[UInt8]) raises:
             _ = String(parse_error(body))
         elif tag == ord("C"):
             _ = parse_command_tag(body)
+        elif tag == ord("A"):
+            _ = String(parse_notification(body))
+        elif tag == ord("G") or tag == ord("H"):
+            _ = parse_copy_response(body)
         at = start + length
     _read_all(rows)
 
@@ -135,6 +143,24 @@ def _complete(tag: String) -> List[UInt8]:
     return _message("C", body)
 
 
+def _notification() -> List[UInt8]:
+    var body = List[UInt8]()
+    _be(body, 4242, 4)
+    _cstr(body, "jobs")
+    _cstr(body, "42")
+    return _message("A", body)
+
+
+def _copy_response(tag: String) -> List[UInt8]:
+    """Text format, three columns."""
+    var body = List[UInt8]()
+    body.append(0)
+    _be(body, 3, 2)
+    for _ in range(3):
+        _be(body, 0, 2)
+    return _message(tag, body)
+
+
 def main() raises:
     print("[mozz] fuzzing PostgreSQL backend messages\n")
     var seeds = List[List[UInt8]]()
@@ -147,6 +173,9 @@ def main() raises:
     seeds.append(_error())
     seeds.append(_complete("INSERT 0 5"))
     seeds.append(_complete("UPDATE 12"))
+    seeds.append(_notification())
+    seeds.append(_copy_response("G"))
+    seeds.append(_copy_response("H"))
     seeds.append(List[UInt8]())
 
     fuzz(

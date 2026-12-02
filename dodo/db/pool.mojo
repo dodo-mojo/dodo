@@ -114,6 +114,20 @@ struct _PoolState[C: Connection](Movable):
         self.config = config.copy()
         self.options = options.copy()
 
+    def give_back(mut self, var conn: Self.C, now: Int, born_ms: Int):
+        """Put `conn` back with the idle ones and wake a waiter."""
+        lock(self.mu)
+        self.idle.append(_Idle[Self.C](conn^, now, born_ms))
+        broadcast(self.cv)
+        unlock(self.mu)
+
+    def forget_one(mut self):
+        """Count one connection as closed and wake a waiter."""
+        lock(self.mu)
+        self.open_count -= 1
+        broadcast(self.cv)
+        unlock(self.mu)
+
     def __deinit__(deinit self):
         while len(self.idle) > 0:
             var entry = self.idle.pop()
@@ -193,10 +207,7 @@ struct Pool[C: Connection](Copyable):
             var conn = Self.C.open(state[].config)
             return Pooled[Self.C](self._state, conn^, monotonic_now_ms())
         except e:
-            lock(state[].mu)
-            state[].open_count -= 1
-            broadcast(state[].cv)
-            unlock(state[].mu)
+            state[].forget_one()
             raise e^
 
     def _too_old(self, born_ms: Int, now: Int) -> Bool:
@@ -242,23 +253,17 @@ struct Pooled[C: Connection](Movable):
         return self._conn
 
     def __deinit__(deinit self):
-        var state = Pointer[_PoolState[Self.C], MutUntrackedOrigin](
-            unsafe_from_address=Int(Pointer(to=self._state[]))
-        )
+        # This may hold the pool's last reference, and Mojo drops `_state`
+        # right after its last use. So the locking happens inside a method
+        # of the state: the call keeps it alive until the lock is released.
         var now = monotonic_now_ms()
-        var limit = state[].options.max_lifetime_ms
+        var limit = self._state[].options.max_lifetime_ms
         var expired = limit > 0 and now - self._born_ms > limit
         var reusable = not self._conn.broken() and not expired
         if reusable:
             reusable = self._conn.reset()
         if not reusable:
             self._conn.close()
-            lock(state[].mu)
-            state[].open_count -= 1
-            broadcast(state[].cv)
-            unlock(state[].mu)
+            self._state[].forget_one()
             return
-        lock(state[].mu)
-        state[].idle.append(_Idle[Self.C](self._conn^, now, self._born_ms))
-        broadcast(state[].cv)
-        unlock(state[].mu)
+        self._state[].give_back(self._conn^, now, self._born_ms)
