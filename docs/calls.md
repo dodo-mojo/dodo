@@ -131,9 +131,11 @@ r.get("/dash", OnLoop(Dash(), tls=TlsConfig(ca_bundle="internal-ca.pem")))
 
 ## Where the calls run
 
-On the unified loop (`serve`, `App.run`), the HTTP/1.1-only loop and
-`serve_cancellable`, each worker has its own client for calls. The request parks (the HTTP/1.1 connection, or one HTTP/2
-stream) while its calls run, and the worker serves other requests:
+On every server loop (`serve`, `App.run`, the HTTP/1.1-only loop,
+`serve_cancellable` and `serve_streaming`), each worker has its own
+client for calls. The request parks (the HTTP/1.1 connection, or one
+HTTP/2 stream) while its calls run, and the worker serves other
+requests:
 
 - Connects never block. A host name is looked up on the offload pool;
   an address is used as it is.
@@ -153,14 +155,21 @@ handler it wraps; one written as a `CancelHandler` sets `may_call`,
 request that is cancelled has its calls cancelled, and `finish` never
 runs.
 
-`serve_streaming` still runs the steps through `OnLoop.serve`, with the
-blocking `HttpClient`, one call after another. So does a server whose
-handler never calls. `TestClient` runs the steps the way a server will.
+A streaming front hands such a request to `conn.offload(stack, req)`,
+as it does a `blocking` one. When `stack.calling(req)` is true and the
+request is not `blocking`, `start` and `finish` run on the worker and
+the calls on its client. The answer comes to `on_offload_done`, in the
+order the requests were offloaded, as an answer from the pool does.
+
+`OnLoop.serve` runs the steps with the blocking `HttpClient`, one call
+after another, where there is no loop: a direct `serve` call, or
+`run_stream_connection`. `TestClient` runs the steps the way a
+server will.
 
 ## HTTP/2
 
 An `https://` call offers `h2` and `http/1.1` through ALPN, and the
-server picks. On the unified loop, calls to an origin that picked `h2`
+server picks. Calls to an origin that picked `h2`
 share one connection, each on its own stream:
 
 - While the first call to an origin is still finding out which protocol

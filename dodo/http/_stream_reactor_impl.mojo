@@ -49,10 +49,23 @@ from dodo.runtime import Reactor, Event, INTEREST_READ, INTEREST_WRITE
 from dodo.runtime.scheduler import load_stop_flag
 from dodo.tcp import TcpListener, TcpStream, accept_fd
 
+from dodo.runtime.pool import Pool
+
+from .calls import Calls
 from .cancel import CancelReason
 from .response import Response
 from .streaming_server import StreamConn, StreamHandler, _OffloadSlot
+from ._loop_calls.client import (
+    CallLimits,
+    call_limits,
+    loop_client,
+    loop_client_free,
+    loop_client_new,
+)
+from ._loop_calls.task import StepAnswer, task_free, task_ptr
 from ._offload_pool import (
+    LoopCall,
+    OffloadCall,
     offload_cancel,
     offload_cancel_all,
     offload_free,
@@ -104,10 +117,11 @@ def _desired_interest(conn: StreamConn) -> Int:
 
 
 struct _StreamOffload(Movable):
-    """The loop's link to the offload pool. The port opens on the first
-    ``StreamConn.offload``, so a front that never offloads starts no
-    pool. This loop has no timer wheel, so handler deadlines are kept
-    here, per job."""
+    """The loop's link to the offload pool and to its client for outgoing
+    calls. The port opens on the first ``StreamConn.offload`` that needs
+    the pool, the client on the first that makes calls, so a front that
+    never offloads starts neither. This loop has no timer wheel, so
+    handler deadlines are kept here, per job or call task."""
 
     var port: Int
     var wake_fd: Int
@@ -115,7 +129,14 @@ struct _StreamOffload(Movable):
     var depth: Int
     var timeout_ms: Int
     var deadlines: Dict[Int, Int]
-    """Job address to its handler deadline, until the job comes back."""
+    """Job or call task address to its handler deadline, until it is
+    answered."""
+    var client: Int
+    """The worker's ``LoopClient`` (ADR-0006), or 0 until a request makes
+    calls."""
+    var limits: CallLimits
+    var loop_calls: Dict[Int, Int]
+    """Call task address to its ``LoopCall``, while its calls run."""
 
     def __init__(out self, wake_fd: Int, config: ServerConfig):
         self.port = 0
@@ -124,8 +145,15 @@ struct _StreamOffload(Movable):
         self.depth = config.offload_queue_depth
         self.timeout_ms = config.handler_timeout_ms
         self.deadlines = Dict[Int, Int]()
+        self.client = 0
+        self.limits = call_limits(config)
+        self.loop_calls = Dict[Int, Int]()
 
     def outstanding(self) -> Int:
+        """Requests on the pool or making calls, not answered yet."""
+        return self.pool_outstanding() + len(self.loop_calls)
+
+    def pool_outstanding(self) -> Int:
         return offload_outstanding(self.port)
 
     def submit[
@@ -143,6 +171,9 @@ struct _StreamOffload(Movable):
     def _queue(mut self, mut conn: StreamConn, fd: Int) raises:
         while len(conn._offload_calls) > 0:
             var call = conn._offload_calls.pop(0)
+            if call.on_loop:
+                conn._offload_slots.append(self._start_calls(call^, fd))
+                continue
             if self.port == 0:
                 self.port = offload_port_open_bare(
                     self.wake_fd, self.threads, self.depth
@@ -152,22 +183,106 @@ struct _StreamOffload(Movable):
                 conn._offload_slots.append(_OffloadSlot(unavailable_response()))
                 continue
             conn._offload_slots.append(_OffloadSlot(job))
-            if self.timeout_ms > 0:
-                self.deadlines[job] = monotonic_now_ms() + self.timeout_ms
+            self._arm_deadline(job)
+
+    def _start_calls(
+        mut self, var call: OffloadCall, fd: Int
+    ) raises -> _OffloadSlot:
+        """Run ``start``. An answer is ready at once; calls go to the
+        client, and the slot waits for their task."""
+        var calls = Calls()
+        var answer = call.start(calls)
+        if not answer.waiting():
+            return _OffloadSlot(_step_response(answer^))
+        if self.client == 0:
+            self.client = loop_client_new(self.limits)
+        var loop_call = call^.into_loop_call(calls^, fd)
+        var task = loop_call.task
+        self.loop_calls[task] = Pool[LoopCall].alloc_move(loop_call^)
+        loop_client(self.client)[].submit(task)
+        self._arm_deadline(task)
+        return _OffloadSlot(task)
+
+    def _arm_deadline(mut self, job: Int):
+        if self.timeout_ms > 0:
+            self.deadlines[job] = monotonic_now_ms() + self.timeout_ms
+
+    def makes_calls(self, job: Int) -> Bool:
+        """Whether ``job`` is a call task rather than a pool job."""
+        return job in self.loop_calls
+
+    def step(mut self, task: Int) raises -> StepAnswer:
+        """The round of ``task`` is back: run its ``finish``. More calls
+        go back to the client."""
+        var loop_call = Pool[LoopCall].get_ptr(self.loop_calls[task])
+        var answer = loop_call[].step(task_ptr(task)[])
+        if answer.waiting():
+            loop_client(self.client)[].submit(task)
+        return answer^
+
+    def end_calls(mut self, task: Int):
+        """``task`` is answered, or nobody waits for it: free it and its
+        handler copy. Call only for a task the client handed back."""
+        self._forget(task)
+        task_free(task)
+
+    def stop_calls(mut self, task: Int):
+        """Nobody waits for ``task`` any more: cancel its calls. The
+        client frees the task."""
+        loop_client(self.client)[].cancel(task)
+        self._forget(task)
+
+    def _forget(mut self, task: Int):
+        try:
+            Pool[LoopCall].free(self.loop_calls.pop(task))
+        except:
+            pass
+        _ = self.deadlines.pop(task, 0)
+
+    def forget_conn(mut self, mut conn: StreamConn, reason: Int):
+        """The connection is going: cancel what it still waits for."""
+        for job in conn._offload_waiting():
+            if self.makes_calls(job):
+                self.stop_calls(job)
+            else:
+                offload_cancel(job, reason)
+        conn._offload_forget()
+
+    def owns(self, fd: Int) -> Bool:
+        """Whether ``fd`` is one of the client's outgoing connections."""
+        if self.client == 0:
+            return False
+        return loop_client(self.client)[].owns(fd)
+
+    def on_event(mut self, ev: Event, mut reactor: Reactor):
+        var fd = Int(ev.token)
+        loop_client(self.client)[].on_event(
+            fd, ev.is_readable(), ev.is_writable(), reactor
+        )
+
+    def take_ready(mut self, mut reactor: Reactor) -> List[Int]:
+        """Run the client; the call tasks whose round is back."""
+        if self.client == 0:
+            return List[Int]()
+        loop_client(self.client)[].run(reactor)
+        return loop_client(self.client)[].take_ready()
 
     def poll_timeout_ms(self, cap_ms: Int) -> Int:
-        """How long to block: until the earliest handler deadline, at
-        most ``cap_ms``."""
+        """How long to block: until the earliest handler deadline or call
+        deadline, at most ``cap_ms``."""
         var wait = cap_ms
         var now = monotonic_now_ms()
         for kv in self.deadlines.items():
             var left = kv.value - now
             if left < wait:
                 wait = left
+        if self.client != 0:
+            wait = min(wait, loop_client(self.client)[].next_timeout_ms(cap_ms))
         return max(wait, 0)
 
     def expired(mut self) -> List[Int]:
-        """Jobs whose handler deadline ran out; forgotten here."""
+        """Jobs and call tasks whose handler deadline ran out; forgotten
+        here."""
         var now = monotonic_now_ms()
         var out = List[Int]()
         for kv in self.deadlines.items():
@@ -176,6 +291,26 @@ struct _StreamOffload(Movable):
         for i in range(len(out)):
             _ = self.deadlines.pop(out[i], 0)
         return out^
+
+    def close(mut self, mut reactor: Reactor):
+        """The loop is stopping: end every call and close the pool port
+        and the client."""
+        for entry in self.loop_calls.items():
+            Pool[LoopCall].free(entry.value)
+        self.loop_calls = Dict[Int, Int]()
+        if self.client != 0:
+            loop_client(self.client)[].close(reactor)
+            loop_client_free(self.client)
+            self.client = 0
+        close_offload_port(self.port)
+        self.port = 0
+
+
+def _step_response(var answer: StepAnswer) -> Response:
+    """The response a finished step came to: its own, or its error."""
+    if answer.resp:
+        return answer.resp.take()
+    return Response(status=answer.err_status, reason=answer.err_reason)
 
 
 def _give_offload_response[
@@ -230,7 +365,7 @@ def _answer_offload[
     except:
         drop_it = True
     if drop_it:
-        _close_conn(reactor, conns, interests, up_to_client, fd, handler)
+        _close_conn(reactor, conns, interests, up_to_client, fd, handler, off)
         return
     try:
         _reconcile_after(reactor, conns, interests, up_to_client, fd)
@@ -285,12 +420,13 @@ def _expire_offloads[
     var jobs = off.expired()
     for i in range(len(jobs)):
         var job = jobs[i]
-        # The job stays alive until the pool hands it back, so its fd
-        # can still be read.
-        var fd = offload_job(job)[].fd
+        var fd = _job_fd(job, off)
         if not _waits_on(conns, fd, job):
             continue
-        offload_cancel(job, CancelReason.TIMEOUT)
+        if off.makes_calls(job):
+            off.stop_calls(job)
+        else:
+            offload_cancel(job, CancelReason.TIMEOUT)
         _answer_offload(
             reactor,
             conns,
@@ -302,6 +438,74 @@ def _expire_offloads[
             handler,
             off,
         )
+
+
+def _job_fd(job: Int, off: _StreamOffload) -> Int:
+    """The connection a pool job or call task answers. Either stays
+    alive until it comes back, so its fd can still be read."""
+    if off.makes_calls(job):
+        return task_ptr(job)[].fd
+    return offload_job(job)[].fd
+
+
+def _deliver_calls[
+    H: StreamHandler
+](
+    mut reactor: Reactor,
+    mut conns: Dict[Int, StreamConn],
+    mut interests: Dict[Int, Int],
+    mut up_to_client: Dict[Int, Int],
+    mut handler: H,
+    mut off: _StreamOffload,
+):
+    """Run the client, and give each request whose round of calls is
+    back its next step, until no round finishes (ADR-0006)."""
+    while True:
+        var tasks = off.take_ready(reactor)
+        if len(tasks) == 0:
+            return
+        for i in range(len(tasks)):
+            _call_back(
+                reactor, conns, interests, up_to_client, tasks[i], handler, off
+            )
+
+
+def _call_back[
+    H: StreamHandler
+](
+    mut reactor: Reactor,
+    mut conns: Dict[Int, StreamConn],
+    mut interests: Dict[Int, Int],
+    mut up_to_client: Dict[Int, Int],
+    task: Int,
+    mut handler: H,
+    mut off: _StreamOffload,
+):
+    """Run ``finish`` for ``task``. More calls go back to the client; an
+    answer goes to its connection. A task nobody waits for is freed."""
+    var fd = task_ptr(task)[].fd
+    if not _waits_on(conns, fd, task):
+        off.end_calls(task)
+        return
+    var answer: StepAnswer
+    try:
+        answer = off.step(task)
+    except:
+        answer = StepAnswer(err_status=500, err_reason="Internal Server Error")
+    if answer.waiting():
+        return
+    off.end_calls(task)
+    _answer_offload(
+        reactor,
+        conns,
+        interests,
+        up_to_client,
+        fd,
+        task,
+        _step_response(answer^),
+        handler,
+        off,
+    )
 
 
 def _client_fds(interests: Dict[Int, Int]) -> List[Int]:
@@ -335,6 +539,7 @@ def _close_conn[
     mut up_to_client: Dict[Int, Int],
     fd: Int,
     mut handler: H,
+    mut off: _StreamOffload,
 ):
     """Tear one connection down: unregister the client fd (and any
     attached upstream fd), fire ``on_close``, drop (which closes the
@@ -363,8 +568,9 @@ def _close_conn[
         # producing before we drop it. No-op for a front managing its
         # own raw-fd upstream.
         conn._maybe_cancel_upstream()
-        # Requests still on the offload pool have no one to answer.
-        conn._offload_cancel_all(CancelReason.PEER_CLOSED)
+        # Requests still on the pool or making calls have no one to
+        # answer.
+        off.forget_conn(conn, CancelReason.PEER_CLOSED)
         try:
             handler.on_close(conn)
         except:
@@ -585,7 +791,13 @@ def _run_stream_loop_impl[
             for i in range(len(idle)):
                 conns[idle[i]].flip_cancel(CancelReason.SHUTDOWN)
                 _close_conn(
-                    reactor, conns, interests, up_to_client, idle[i], handler
+                    reactor,
+                    conns,
+                    interests,
+                    up_to_client,
+                    idle[i],
+                    handler,
+                    off,
                 )
         if settle_deadline != 0:
             if (
@@ -660,6 +872,11 @@ def _run_stream_loop_impl[
                     )
                 continue
 
+            # ── The client's own sockets, for outgoing calls ───────
+            if off.owns(tok):
+                off.on_event(ev, reactor)
+                continue
+
             # ── Upstream readiness: pump via on_upstream ───────────
             if tok in up_to_client:
                 var client_fd = up_to_client[tok]
@@ -692,6 +909,7 @@ def _run_stream_loop_impl[
                         up_to_client,
                         client_fd,
                         handler,
+                        off,
                     )
                 else:
                     _reconcile_after(
@@ -713,7 +931,13 @@ def _run_stream_loop_impl[
                 if not conns[tok].inbound_enabled():
                     conns[tok].flip_cancel(CancelReason.PEER_CLOSED)
                     _close_conn(
-                        reactor, conns, interests, up_to_client, tok, handler
+                        reactor,
+                        conns,
+                        interests,
+                        up_to_client,
+                        tok,
+                        handler,
+                        off,
                     )
                     continue
 
@@ -758,15 +982,19 @@ def _run_stream_loop_impl[
 
             if drop_it:
                 _close_conn(
-                    reactor, conns, interests, up_to_client, tok, handler
+                    reactor, conns, interests, up_to_client, tok, handler, off
                 )
                 continue
 
             # Reconcile upstream registration + re-arm write interest.
             _reconcile_after(reactor, conns, interests, up_to_client, tok)
 
-        if off.outstanding() > 0:
+        if off.pool_outstanding() > 0:
             _deliver_offloads(
+                reactor, conns, interests, up_to_client, handler, off
+            )
+        if off.client != 0:
+            _deliver_calls(
                 reactor, conns, interests, up_to_client, handler, off
             )
         if len(off.deadlines) > 0:
@@ -778,5 +1006,7 @@ def _run_stream_loop_impl[
     # client fds; the upstream entries in ``up_to_client`` are cleaned up
     # by ``_close_conn`` as each owning connection is torn down.
     for fd_key in _client_fds(interests):
-        _close_conn(reactor, conns, interests, up_to_client, fd_key, handler)
-    close_offload_port(off.port)
+        _close_conn(
+            reactor, conns, interests, up_to_client, fd_key, handler, off
+        )
+    off.close(reactor)

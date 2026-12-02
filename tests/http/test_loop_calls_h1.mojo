@@ -27,7 +27,7 @@ from dodo.runtime import Pool
 from dodo.runtime._libc_time import monotonic_now_ms
 from dodo.runtime._thread import ThreadHandle, _OpaquePtr, _null_ptr
 from dodo.runtime.scheduler_stats import store_stop_flag
-from dodo.tcp import TcpStream
+from dodo.tcp import TcpListener, TcpStream
 from dodo.testing import fork_server, kill_forked_server
 from dodo.utils import exit, fork, usleep
 
@@ -217,10 +217,15 @@ struct _Servers:
         loop: String,
         config: ServerConfig = ServerConfig(),
         stop_after_us: Int = 0,
+        backend: String = "",
     ) raises:
-        var back = HttpServer.bind(SocketAddr.localhost(0))
-        var base = String("http://127.0.0.1:", Int(back.local_addr().port))
-        self.backend = fork_server(back^, _backend())
+        """Calls go to ``backend`` when given, else to a forked one."""
+        var base = backend
+        self.backend = 0
+        if base == "":
+            var back = HttpServer.bind(SocketAddr.localhost(0))
+            base = String("http://127.0.0.1:", Int(back.local_addr().port))
+            self.backend = fork_server(back^, _backend())
         var srv = HttpServer.bind(SocketAddr.localhost(0), config.copy())
         self.port = Int(srv.local_addr().port)
         var pid = fork()
@@ -240,7 +245,8 @@ struct _Servers:
 
     def stop(self):
         kill_forked_server(self.front)
-        kill_forked_server(self.backend)
+        if self.backend != 0:
+            kill_forked_server(self.backend)
 
 
 def _stop_in_a_while(mut srv: HttpServer, delay_us: Int) raises:
@@ -282,6 +288,51 @@ def _read_once(mut conn: TcpStream) raises -> String:
     var buf = List[UInt8](length=4096, fill=0)
     var n = conn.read(buf.unsafe_ptr(), 4096)
     return String(unsafe_from_utf8=Span(buf)[:n])
+
+
+# ── A stand-in backend that sees whether a call is cancelled ───────────────
+
+
+struct _Watcher(Movable):
+    """Stands in for the backend: takes the front's call and never
+    answers it, so the test can see whether the front hangs up."""
+
+    var listener: TcpListener
+
+    def __init__(out self) raises:
+        self.listener = TcpListener.bind(SocketAddr.localhost(0))
+        self.listener._socket.set_nonblocking(True)
+
+    def base(self) -> String:
+        var port = Int(self.listener.local_addr().port)
+        return String("http://127.0.0.1:", port)
+
+    def take_call(self) raises -> TcpStream:
+        """The front's call. Raises when none comes within 3 s."""
+        var deadline = monotonic_now_ms() + 3_000
+        while monotonic_now_ms() < deadline:
+            try:
+                var call = self.listener.accept()
+                call._socket.set_nonblocking(False)
+                return call^
+            except:
+                usleep(5_000)
+        raise Error("the front made no call")
+
+
+def _hung_up(mut call: TcpStream, within_ms: Int) raises -> Bool:
+    """Whether the front closes ``call`` within ``within_ms``, reading
+    its request on the way."""
+    call.set_recv_timeout(within_ms)
+    var buf = List[UInt8](length=4096, fill=0)
+    var start = monotonic_now_ms()
+    try:
+        while call.read(buf.unsafe_ptr(), 4096) > 0:
+            pass
+        return True
+    except:
+        # A reset is a hang-up too; the timeout is not.
+        return monotonic_now_ms() - start < within_ms
 
 
 # ── Checks, run on each loop ───────────────────────────────────────────────
@@ -360,6 +411,37 @@ def _client_that_leaves(loop: String) raises:
     assert_equal(after, "A:/a?t=tok|B", loop)
 
 
+def _leaving_cancels_calls(loop: String) raises:
+    var watcher = _Watcher()
+    var servers = _Servers(loop, backend=watcher.base())
+    var hung_up: Bool
+    try:
+        var parked = _send_raw(servers.port, "/slow")
+        var call = watcher.take_call()
+        parked.close()
+        hung_up = _hung_up(call, 1_000)
+    finally:
+        servers.stop()
+    assert_true(hung_up, loop)
+
+
+def _deadline_cancels_calls(loop: String) raises:
+    var watcher = _Watcher()
+    var config = ServerConfig(handler_timeout_ms=200)
+    var servers = _Servers(loop, config^, backend=watcher.base())
+    var hung_up: Bool
+    var reply: String
+    try:
+        var parked = _send_raw(servers.port, "/slow")
+        var call = watcher.take_call()
+        hung_up = _hung_up(call, 1_000)
+        reply = _read_once(parked)
+    finally:
+        servers.stop()
+    assert_true(hung_up, loop)
+    assert_true(reply.startswith("HTTP/1.1 503"), reply)
+
+
 def _stop_answers_parked(loop: String) raises:
     var config = ServerConfig(shutdown_timeout_ms=10_000)
     var servers = _Servers(loop, config^, stop_after_us=300_000)
@@ -399,6 +481,16 @@ def test_a_call_timeout_wakes_an_idle_worker_on_time() raises:
 def test_a_client_that_leaves_does_not_hurt_the_worker() raises:
     _client_that_leaves(_CANCEL)
     _client_that_leaves(_H1)
+
+
+def test_a_client_that_leaves_cancels_its_calls() raises:
+    _leaving_cancels_calls(_CANCEL)
+    _leaving_cancels_calls(_H1)
+
+
+def test_the_handler_deadline_cancels_the_calls() raises:
+    _deadline_cancels_calls(_CANCEL)
+    _deadline_cancels_calls(_H1)
 
 
 def test_a_stop_still_answers_a_request_waiting_on_calls() raises:
