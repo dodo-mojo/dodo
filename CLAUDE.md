@@ -34,7 +34,7 @@ A Mojo web framework with HTTP, AI (MAX), GPU kernels, computer vision and agent
 - Mojo 1.2.0 via pixi (`~/.pixi/bin`). `.pixi/config.toml` keeps the env out of the repo (detached environments). MAX 26.7.0 is only in the pixi envs `ai` (`max-core`: runtime, C API, `max.gpu`) and `ai-export` (adds MAX's Python API, only to export model graphs); the default env has no MAX (ADR-0012).
 - Build, test and run commands are in `AGENTS.md`. Use `AGG_JOBS=2` on 16 GB machines.
 - Mojo 1.x: `def` only (`fn` is removed), and `raises` must be explicit. GPU code is under `max.gpu`.
-- GPU work runs on the Windows machine's RTX 5070 (verified working). The Mac's Apple GPU runs MAX graphs too, after `xcodebuild -downloadComponent MetalToolchain`, but libmax lends device memory in place only on CUDA.
+- GPU work runs on the Windows machine's RTX 5070 (verified working). The Mac's Apple GPU runs MAX graphs too, after `xcodebuild -downloadComponent MetalToolchain`, but libmax cannot lend Metal memory in place (on CUDA: not checked yet).
 - Reference clones live in WSL under `~/src/`.
 - WSL2's wall clock jumps 2–3 s when it resyncs. Time benchmarks with a monotonic clock, or rerun any `wrk` run with a p99 around 1–2 s.
 - **Stale builds after Windows-side edits:** WSL can keep old memory-mapped pages of a file edited from Windows, and Mojo compiles that old code. Before building, run `wsl -d Ubuntu-24.04 -u root -- sh -c "sync; echo 3 > /proc/sys/vm/drop_caches"`. Never trust a binary from a build whose exit status you didn't check.
@@ -42,7 +42,7 @@ A Mojo web framework with HTTP, AI (MAX), GPU kernels, computer vision and agent
 ## Rules that bite
 
 - Commits: `type: one line`, with no em dashes, no body, and **no Claude co-author trailer**. Only commit when asked.
-- All doc changes from one session go in one `docs:` commit.
+- Doc changes go in the same commit as the code they describe, never in a separate `docs:` commit.
 - Every feature or fix gets a branch from `dev` (`type/short-name`) and a PR into `dev`, as in `CONTRIBUTING.md`. Never delete branches, even after merge.
 - Ask the human one decision at a time, with a recommendation.
 - Offloaded blocking work (`Offload`, `block_in_pool`, `resolve_async`) uses `ThreadHandle.spawn_os`, never a pool task: joining a pool task from a reactor worker can run the task on that worker.

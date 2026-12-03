@@ -19,6 +19,7 @@ from maxc import (
     M_INT64,
     Status,
     init_model,
+    is_on_host,
     load_mef,
     load_safetensors,
     new_context,
@@ -31,6 +32,7 @@ from maxc import (
 )
 
 comptime RUNS = 200
+comptime MIN_COSINE = 0.9999
 
 
 def ms_since(start: Int) -> Float64:
@@ -86,12 +88,7 @@ def run_once(
     )
     status.check("get output")
     var on_host = tensor
-    if (
-        external_call["M_isHostDevice", Int32](
-            external_call["M_getTensorDevice", Int](tensor)
-        )
-        == 0
-    ):
+    if not is_on_host(tensor):
         on_host = external_call["M_copyTensorToDevice", Int](
             tensor, host, status.handle
         )
@@ -184,6 +181,15 @@ def main() raises:
     # MAX's BERT graph returns the token sum, not the mean (Python MAX
     # gives the same numbers), so compare direction and report the scale.
     var reference = read_numbers(out_dir + "/reference.txt")
+    if len(reference) == 0:
+        raise Error("reference.txt is empty")
+    if len(reference) != len(embedding):
+        raise Error(
+            "embedding has "
+            + String(len(embedding))
+            + " numbers, the reference "
+            + String(len(reference))
+        )
     var dot = 0.0
     var norm_a = 0.0
     var norm_b = 0.0
@@ -213,5 +219,9 @@ def main() raises:
         Float64(rss_start) / 1e6,
         ")",
     )
-    if cosine < 0.9999:
+    # Written as "not at least" so a NaN cosine fails too.
+    if not cosine >= MIN_COSINE:
         raise Error("embedding does not match the NumPy reference")
+    # The registry borrows these by address, so they live until the end.
+    _ = names^
+    _ = data^

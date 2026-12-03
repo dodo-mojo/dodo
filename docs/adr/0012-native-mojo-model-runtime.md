@@ -38,7 +38,9 @@ The spike (`research/max-spike/`, how to run it in its README) settled how:
 4. **dodo owns everything around the forward pass.** For an LLM, MAX's
    graph is one forward step. dodo writes in Mojo: the paged KV cache and
    its page table, the per-step inputs the attention kernels read (cache
-   lengths, max lengths, dispatch metadata, the packed page stride `-1`),
+   lengths, max lengths, dispatch metadata, the packed page stride `-1`;
+   the GPU partition count comes from MAX's own rule,
+   `mha_decoding_num_partitions`, which Mojo imports from `nn`),
    sampling (argmax so far), and tokenizers (the spike took token ids from
    Python). The graph's inputs are MAX internals that can change between
    releases, so the exporter records them and the loader checks them.
@@ -52,7 +54,8 @@ The spike (`research/max-spike/`, how to run it in its README) settled how:
 ## Measured on macOS (Apple M5, 32 GB)
 
 Every run checks its output against Python: MiniLM against a NumPy BERT
-(cosine above 0.99999), Qwen3 token for token against Python MAX's greedy
+(cosine at least 0.9999; measured 0.9999999 on the CPU, 0.999999 on the
+Apple GPU), Qwen3 token for token against Python MAX's greedy
 output.
 
 | Model | Device | Load | Per request | Peak memory |

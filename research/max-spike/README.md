@@ -14,8 +14,8 @@ compiled graph to a MEF file; the weights stay in the untouched
 ## Models
 
 ```bash
-pixi run -e ai-export hf download sentence-transformers/all-MiniLM-L6-v2 config.json vocab.txt model.safetensors --local-dir models/minilm
-pixi run -e ai-export hf download Qwen/Qwen3-0.6B --local-dir models/qwen3-0.6b
+pixi run -e ai-export hf download sentence-transformers/all-MiniLM-L6-v2 config.json vocab.txt model.safetensors --local-dir build/models/minilm
+pixi run -e ai-export hf download Qwen/Qwen3-0.6B --local-dir build/models/qwen3-0.6b
 ```
 
 ## Export (Python, once per model and device)
@@ -24,8 +24,8 @@ pixi run -e ai-export hf download Qwen/Qwen3-0.6B --local-dir models/qwen3-0.6b
 exported for, so the GPU export runs on the machine with that GPU.
 
 ```bash
-pixi run -e ai-export python -I research/max-spike/export_minilm.py models/minilm out/minilm <device>
-pixi run -e ai-export python -I research/max-spike/export_qwen3.py models/qwen3-0.6b out/qwen3-<device> <device>
+pixi run -e ai-export python -I research/max-spike/export_minilm.py build/models/minilm build/out/minilm <device>
+pixi run -e ai-export python -I research/max-spike/export_qwen3.py build/models/qwen3-0.6b build/out/qwen3-<device> <device>
 ```
 
 ## Build and run (Mojo, no Python)
@@ -36,8 +36,8 @@ which the runtime fails with "unable to locate compiler_rt".
 ```bash
 pixi run -e ai bash -c 'mojo build -I research/max-spike research/max-spike/run_minilm.mojo -o build/run_minilm -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lmax'
 pixi run -e ai bash -c 'mojo build -I research/max-spike research/max-spike/run_qwen3.mojo -o build/run_qwen3 -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lmax'
-pixi run -e ai build/run_minilm out/minilm models/minilm/model.safetensors <device>
-pixi run -e ai bash -c 'build/run_qwen3 out/qwen3-<device> models/qwen3-0.6b/model.safetensors out/qwen3-<device>/qwen3-*.mef <device>'
+pixi run -e ai build/run_minilm build/out/minilm build/models/minilm/model.safetensors <device>
+pixi run -e ai bash -c 'build/run_qwen3 build/out/qwen3-<device> build/models/qwen3-0.6b/model.safetensors build/out/qwen3-<device>/qwen3-*.mef <device>'
 ```
 
 Each run fails unless its output matches the Python reference.
@@ -48,5 +48,6 @@ Each run fails unless its output matches the Python reference.
   `xcodebuild -downloadComponent MetalToolchain` (839 MB).
 - MAX's BERT graph returns the token sum, not the mean, so `run_minilm`
   compares direction (cosine) and prints the scale.
-- Qwen3 decode on a Mac GPU stops with an error on purpose: libmax can lend
-  device memory in place only on CUDA (see ADR-0012).
+- Qwen3 decode on a Mac GPU stops with an error on purpose: libmax cannot
+  lend Metal memory in place. It should on CUDA, but that is not checked yet
+  (see ADR-0012).

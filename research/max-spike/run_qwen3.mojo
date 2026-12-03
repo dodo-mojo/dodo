@@ -16,6 +16,9 @@ from std.sys import argv
 from std.time import perf_counter_ns
 
 from max.gpu.host import DeviceBuffer, DeviceContext
+from nn.attention.gpu.mha_decode_partition_heuristic import (
+    mha_decoding_num_partitions,
+)
 
 from maxc import (
     M_ACCELERATOR,
@@ -28,6 +31,7 @@ from maxc import (
     Status,
     borrow_input,
     init_model,
+    is_on_host,
     load_mef,
     load_safetensors,
     new_context,
@@ -72,7 +76,10 @@ def read_ids(path: String) raises -> List[Int64]:
 
 def graph_weight_name(hf_name: String) -> String:
     """MAX's Qwen3 graph drops the `model.` prefix Hugging Face uses."""
-    return hf_name.replace("model.", "")
+    var prefix = "model."
+    if hf_name.startswith(prefix):
+        return String(hf_name[byte = prefix.byte_length() :])
+    return hf_name
 
 
 def bf16_to_f32(
@@ -188,7 +195,7 @@ struct Sequence(Movable):
     MAX lends host memory to a CPU graph in place, but copies it for a GPU
     graph, and its C API cannot allocate device memory. So on the GPU the
     cache comes from Mojo's own GPU API, which MAX should lend in place on
-    CUDA (decode matching Python proves it). The signal buffer belongs to
+    CUDA (not checked on CUDA yet; decode matching Python would prove it). The signal buffer belongs to
     the model; with one sequence it simply lives here.
     """
 
@@ -246,6 +253,33 @@ def argmax(logits: Pointer[Float32, ImmutAnyOrigin], count: Int) -> Int64:
     return Int64(best)
 
 
+struct StepInputs(Movable):
+    """The small inputs of one forward step.
+
+    They are lent to libmax by address and read while the step runs, so
+    the caller keeps this alive until execute returns.
+    """
+
+    var row_offsets: List[UInt32]
+    var return_n_logits: List[Int64]
+    var cache_lengths: List[UInt32]
+    var max_prompt_length: List[UInt32]
+    var max_cache_length: List[UInt32]
+    var page_stride: List[Int64]
+    var dispatch: List[Int64]
+
+    def __init__(out self, cached: Int, count: Int, partitions: Int):
+        var total = cached + count
+        self.row_offsets = [0, UInt32(count)]
+        self.return_n_logits = [1]
+        self.cache_lengths = [UInt32(cached)]
+        self.max_prompt_length = [UInt32(count)]
+        self.max_cache_length = [UInt32(total)]
+        self.page_stride = [PACKED_PAGE_STRIDE]
+        # Batch size, widest prompt, attention partitions, longest cache.
+        self.dispatch = [1, Int64(count), Int64(partitions), Int64(total)]
+
+
 struct Runner(Movable):
     """The model, the devices it runs on, and the dtype of its KV cache."""
 
@@ -254,6 +288,7 @@ struct Runner(Movable):
     var host: Int
     var device: Int
     var kv_dtype: Int
+    var gpu: Optional[DeviceContext]
 
     def __init__(
         out self,
@@ -262,12 +297,25 @@ struct Runner(Movable):
         host: Int,
         device: Int,
         kv_dtype: Int,
-    ):
+        on_gpu: Bool,
+    ) raises:
         self.context = context
         self.model = model
         self.host = host
         self.device = device
         self.kv_dtype = kv_dtype
+        self.gpu = None
+        if on_gpu:
+            self.gpu = DeviceContext()
+
+    def attention_partitions(self, total: Int) raises -> Int:
+        """How many parts the GPU attention splits the cache into.
+
+        Uses MAX's own rule, as its Python pipeline does; the CPU uses one.
+        """
+        if not self.gpu:
+            return 1
+        return mha_decoding_num_partitions(1, total, KV_HEADS, self.gpu.value())
 
     def forward(
         self, mut sequence: Sequence, tokens: List[Int64], status: Status
@@ -279,14 +327,8 @@ struct Runner(Movable):
         if total > MAX_TOKENS:
             raise Error("sequence is longer than its pages")
 
-        var row_offsets: List[UInt32] = [0, UInt32(count)]
-        var return_n_logits: List[Int64] = [1]
-        var cache_lengths: List[UInt32] = [UInt32(sequence.cached)]
-        var max_prompt_length: List[UInt32] = [UInt32(count)]
-        var max_cache_length: List[UInt32] = [UInt32(total)]
-        var page_stride: List[Int64] = [PACKED_PAGE_STRIDE]
-        # Batch size, widest prompt, partitions (one here), longest cache.
-        var dispatch: List[Int64] = [1, Int64(count), 1, Int64(total)]
+        var partitions = self.attention_partitions(total)
+        var step = StepInputs(sequence.cached, count, partitions)
 
         # Inputs 0, 1 and 3 to 6 live on the model's device; the rest on the host.
         var device = self.device
@@ -296,10 +338,15 @@ struct Runner(Movable):
             0, Int(tokens.unsafe_ptr()), [Int64(count)], M_INT64, device, status
         )
         inputs.set(
-            1, Int(row_offsets.unsafe_ptr()), [2], M_UINT32, device, status
+            1, Int(step.row_offsets.unsafe_ptr()), [2], M_UINT32, device, status
         )
         inputs.set(
-            2, Int(return_n_logits.unsafe_ptr()), [1], M_INT64, host, status
+            2,
+            Int(step.return_n_logits.unsafe_ptr()),
+            [1],
+            M_INT64,
+            host,
+            status,
         )
         inputs.set(
             3, sequence.signal_data, [SIGNAL_BYTES], M_UINT8, device, status
@@ -308,37 +355,54 @@ struct Runner(Movable):
             4, sequence.kv_data, kv_shape(), self.kv_dtype, device, status
         )
         inputs.set(
-            5, Int(cache_lengths.unsafe_ptr()), [1], M_UINT32, device, status
+            5,
+            Int(step.cache_lengths.unsafe_ptr()),
+            [1],
+            M_UINT32,
+            device,
+            status,
         )
         var page_table = Int(sequence.page_table.unsafe_ptr())
         inputs.set(
             6, page_table, [1, PAGES_PER_SEQUENCE], M_UINT32, device, status
         )
         inputs.set(
-            7, Int(max_prompt_length.unsafe_ptr()), [1], M_UINT32, host, status
+            7,
+            Int(step.max_prompt_length.unsafe_ptr()),
+            [1],
+            M_UINT32,
+            host,
+            status,
         )
         inputs.set(
-            8, Int(max_cache_length.unsafe_ptr()), [1], M_UINT32, host, status
+            8,
+            Int(step.max_cache_length.unsafe_ptr()),
+            [1],
+            M_UINT32,
+            host,
+            status,
         )
-        inputs.set(9, Int(page_stride.unsafe_ptr()), [1], M_INT64, host, status)
-        inputs.set(10, Int(dispatch.unsafe_ptr()), [4], M_INT64, host, status)
+        inputs.set(
+            9, Int(step.page_stride.unsafe_ptr()), [1], M_INT64, host, status
+        )
+        inputs.set(
+            10, Int(step.dispatch.unsafe_ptr()), [4], M_INT64, host, status
+        )
 
         var outputs = external_call["M_executeModelSync", Int](
             self.context, self.model, inputs.map, status.handle
         )
         status.check("execute")
+        # libmax read these during execute; only now may they be freed.
+        _ = step^
+        _ = inputs^
         var output_name = String("output0")
         var logits = external_call["M_getTensorByNameFrom", Int](
             outputs, output_name.as_c_string_span(), status.handle
         )
         status.check("get logits")
         var on_host = logits
-        if (
-            external_call["M_isHostDevice", Int32](
-                external_call["M_getTensorDevice", Int](logits)
-            )
-            == 0
-        ):
+        if not is_on_host(logits):
             on_host = external_call["M_copyTensorToDevice", Int](
                 logits, self.host, status.handle
             )
@@ -389,9 +453,13 @@ def main() raises:
     var model = init_model(context, compiled, registry, status)
     var model_ms = ms_since(started)
 
-    var runner = Runner(context, model, host, device, kv_dtype)
+    var runner = Runner(context, model, host, device, kv_dtype, on_gpu)
     var prompt = read_ids(out_dir + "/prompt.txt")
     var reference = read_ids(out_dir + "/reference.txt")
+    if len(reference) == 0:
+        raise Error("reference.txt is empty")
+    if len(reference) > TIMED_TOKENS:
+        raise Error("reference.txt is longer than the generated text")
     var sequence = Sequence(on_gpu, kv_dtype)
 
     started = perf_counter_ns()
@@ -430,3 +498,5 @@ def main() raises:
     print("peak rss MB:", Float64(resident_bytes()) / 1e6)
     if not matches:
         raise Error("generated ids differ from Python MAX")
+    # The registry borrows the weights by address, so they live until the end.
+    _ = weights^

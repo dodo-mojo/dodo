@@ -65,7 +65,8 @@ def read_safetensors(path: Path) -> dict[str, np.ndarray]:
         if name == "__metadata__" or info["dtype"] != "F32":
             continue
         start, end = info["data_offsets"]
-        tensors[name] = np.frombuffer(body[start:end], dtype=np.float32).reshape(info["shape"])
+        flat = np.frombuffer(body[start:end], dtype=np.float32)
+        tensors[name] = flat.reshape(info["shape"])
     return tensors
 
 
@@ -73,6 +74,17 @@ def layer_norm(x, weight, bias, eps):
     mean = x.mean(-1, keepdims=True)
     var = ((x - mean) ** 2).mean(-1, keepdims=True)
     return (x - mean) / np.sqrt(var + eps) * weight + bias
+
+
+def norm(x, w: dict, name: str, cfg):
+    """The layer norm stored under `name` in the weights."""
+    weight = w[name + ".weight"]
+    bias = w[name + ".bias"]
+    return layer_norm(x, weight, bias, cfg.layer_norm_eps)
+
+
+def write_lines(path: Path, values: list[str]) -> None:
+    path.write_text("\n".join(values) + "\n")
 
 
 def gelu(x):
@@ -89,7 +101,7 @@ def numpy_bert(ids: list[int], w: dict, cfg) -> np.ndarray:
         + w["embeddings.position_embeddings.weight"][:n]
         + w["embeddings.token_type_embeddings.weight"][0]
     )
-    x = layer_norm(x, w["embeddings.LayerNorm.weight"], w["embeddings.LayerNorm.bias"], cfg.layer_norm_eps)
+    x = norm(x, w, "embeddings.LayerNorm", cfg)
     heads = cfg.num_attention_heads
     size = cfg.hidden_size // heads
     for i in range(cfg.num_hidden_layers):
@@ -98,18 +110,22 @@ def numpy_bert(ids: list[int], w: dict, cfg) -> np.ndarray:
         def linear(name, v):
             return v @ w[p + name + ".weight"].T + w[p + name + ".bias"]
 
-        q = linear("attention.self.query", x).reshape(n, heads, size).transpose(1, 0, 2)
-        k = linear("attention.self.key", x).reshape(n, heads, size).transpose(1, 0, 2)
-        v = linear("attention.self.value", x).reshape(n, heads, size).transpose(1, 0, 2)
+        def split_heads(tensor):
+            """(tokens, hidden) to (heads, tokens, head size)."""
+            return tensor.reshape(n, heads, size).transpose(1, 0, 2)
+
+        q = split_heads(linear("attention.self.query", x))
+        k = split_heads(linear("attention.self.key", x))
+        v = split_heads(linear("attention.self.value", x))
         scores = q @ k.transpose(0, 2, 1) / np.sqrt(size)
         scores = np.exp(scores - scores.max(-1, keepdims=True))
         scores = scores / scores.sum(-1, keepdims=True)
         context = (scores @ v).transpose(1, 0, 2).reshape(n, cfg.hidden_size)
         attended = linear("attention.output.dense", context)
-        x = layer_norm(attended + x, w[p + "attention.output.LayerNorm.weight"], w[p + "attention.output.LayerNorm.bias"], cfg.layer_norm_eps)
+        x = norm(attended + x, w, p + "attention.output.LayerNorm", cfg)
         hidden = gelu(linear("intermediate.dense", x))
         out = linear("output.dense", hidden)
-        x = layer_norm(out + x, w[p + "output.LayerNorm.weight"], w[p + "output.LayerNorm.bias"], cfg.layer_norm_eps)
+        x = norm(out + x, w, p + "output.LayerNorm", cfg)
     return x.mean(0)
 
 
@@ -153,11 +169,11 @@ def main() -> None:
     for index, line in enumerate((model_dir / "vocab.txt").read_text().splitlines()):
         vocab[line] = index
     ids = wordpiece(SENTENCE, vocab)
-    (out_dir / "tokens.txt").write_text("\n".join(str(i) for i in ids) + "\n")
+    write_lines(out_dir / "tokens.txt", [str(i) for i in ids])
 
     raw = read_safetensors(model_dir / "model.safetensors")
     reference = numpy_bert(ids, raw, hf)
-    (out_dir / "reference.txt").write_text("\n".join(f"{v:.8f}" for v in reference) + "\n")
+    write_lines(out_dir / "reference.txt", [f"{v:.8f}" for v in reference])
     print(f"tokens: {ids}")
     print(f"reference[:4]: {reference[:4]}")
 

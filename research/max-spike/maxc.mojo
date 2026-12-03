@@ -159,6 +159,14 @@ def borrow_input(inputs: Int, data: Int, spec: Int, status: Status) raises:
     status.check("borrow input")
 
 
+def is_on_host(tensor: Int) -> Bool:
+    """Whether a tensor's data lives in host memory."""
+    var device = external_call["M_getTensorDevice", Int](tensor)
+    var on_host = external_call["M_isHostDevice", Int32](device) != 0
+    external_call["M_freeDevice", NoneType](device)
+    return on_host
+
+
 def resident_bytes() -> Int:
     """Peak resident memory of this process, from getrusage."""
     var usage = List[Int64](length=32, fill=0)
