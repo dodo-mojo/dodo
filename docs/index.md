@@ -28,7 +28,7 @@ Every relative link below is a file of these docs. `tools/save_docs.py dodo` wri
 - [ADR-0009: Native database drivers](adr/0009-database-drivers.md): A web backend needs a database, and dodo has no way to reach one.
 - [ADR-0010: Database migrations](adr/0010-database-migrations.md): ADR-0009 shipped the SQL drivers without a way to change a schema over time.
 - [ADR-0011: PostgreSQL LISTEN/NOTIFY and COPY](adr/0011-postgres-listen-notify-and-copy.md): ADR-0009 left PostgreSQL's `LISTEN/NOTIFY` and `COPY` out of v1.
-- [0012: Models run through native Mojo, never Python](adr/0012-native-mojo-model-runtime.md): v1 now holds `dodo.ai`: loading a model once and serving it from handlers, with a batching queue shared by the workers (design §5).
+- [0012: Models run through native Mojo, never Python](adr/0012-native-mojo-model-runtime.md): v1 now holds `dodo_ai`: loading a model once and serving it from handlers, with a batching queue shared by the workers (design §5).
 - [ADR template](adr/template.md): What problem made this decision needed.
 
 ## Audits

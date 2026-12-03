@@ -36,9 +36,20 @@ sysroot_linux-aarch64 = ">=2.34"
 [feature.bench.target.linux-64.dependencies]
 wrk = ">=4.2.0"
 
+# AI work only (ADR-0012). `ai` is what an app runs with: the MAX runtime
+# and its C API, no Python packages. `ai-export` adds MAX's Python API,
+# used once to export a model graph to a MEF file.
+[feature.ai.dependencies]
+max-core = "==26.7.0"
+
+[feature.ai-export.dependencies]
+max-serve = "==26.7.0"  # MAX Python API plus the model architectures
+
 [environments]
 default = { solve-group = "default" }
 bench = { features = ["bench"], solve-group = "default" }
+ai = { features = ["ai"], solve-group = "default" }
+ai-export = { features = ["ai", "ai-export"], solve-group = "ai-export" }
 
 [tasks]
 ci = "bash tools/ci.sh"

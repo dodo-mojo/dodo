@@ -37,9 +37,9 @@ HTTP/3, a built-in ORM, an HTML templating engine (prompt templates are in, see 
  ───────────────────────────────────────────────────────────────
  dodo.app    App, Router (radix tree), Request/Response, extractors,
              middleware, JSON, static files, errors (problem+json)
- dodo.ai     model hosting via MAX, request batching, SSE token streams   ┐ optional:
- dodo.gpu    DeviceContext ownership per worker, buffer pools, helpers    │ depends on `max`
- dodo.vision image/video decode, GPU pre/postprocessing, vision models   ┘
+ dodo_ai     model hosting via MAX, request batching, SSE token streams  ┐ optional package
+ dodo_gpu    DeviceContext ownership per worker, buffer pools, helpers   │ `dodo-ai`, depends
+ dodo_vision image/video decode, GPU pre/postprocessing, vision models  ┘ on `max-core`
  dodo.agent  model clients, tool + prompt templates, agent loop, MCP,
              evals, traces (remote-API models need no `max`)
  dodo.prof   spans, per-route histograms, /_dodo/metrics, perf/nsys hooks
@@ -52,7 +52,7 @@ HTTP/3, a built-in ORM, an HTML templating engine (prompt templates are in, see 
              per-target constants)
 ```
 
-The networking layers start as an imported fork (ADR-0003), so their package names follow the import (`dodo.net`, `dodo.runtime`, `dodo.http`, `dodo.tls`, and so on) rather than this sketch. The core depends only on the Mojo stdlib. `dodo.ai`, `dodo.gpu` and `dodo.vision` depend on `max`, so a plain web service doesn't pull in about 1 GB of MAX.
+The networking layers start as an imported fork (ADR-0003), so their package names follow the import (`dodo.net`, `dodo.runtime`, `dodo.http`, `dodo.tls`, and so on) rather than this sketch. The core depends only on the Mojo stdlib. `dodo_ai`, `dodo_gpu` and `dodo_vision` depend on `max-core` and ship in their own conda package, `dodo-ai`, so a plain web service doesn't pull in MAX (202 MB on disk on macOS). They are top-level packages because Mojo has no namespace packages (ADR-0012).
 
 ### 3.1 Concurrency model: thread-per-core with offload
 
@@ -109,7 +109,7 @@ Syntax is illustrative and will be adjusted to what Mojo 1.2 allows.
 
 ```mojo
 from dodo import App, AppState, PathParams, Request, Response
-from dodo.ai import Model, sse
+from dodo_ai import Model, sse
 
 @fieldwise_init
 struct Models(AppState):
@@ -143,11 +143,11 @@ Design rules for the API:
 - One obvious way to do each thing. Agents and humans both benefit from fewer choices.
 - Escape hatch: `std.python` interop for libraries that don't exist in Mojo yet (DB drivers, SDKs). It works, but stays off the hot path.
 
-## 5. AI and GPU (`dodo.ai`, `dodo.gpu`)
+## 5. AI and GPU (`dodo_ai`, `dodo_gpu`)
 
-- **Model hosting:** load MAX models once per process. Each worker submits to a shared **batching queue** that groups concurrent requests into GPU batches (configurable max batch size and max wait).
+- **Model hosting:** load MAX models once per process, from a MEF exported once with MAX's Python API, through MAX's C API (ADR-0012). Each worker submits to a shared **batching queue** that groups concurrent requests into GPU batches (configurable max batch size and max wait).
 - **Streaming:** `sse(...)` and WebSocket streams take a token iterator, and back-pressure from slow clients never blocks the GPU.
-- **Custom kernels:** `dodo.gpu` gives each worker a `DeviceContext` and pooled device buffers, so a handler can run a Mojo kernel on request data (embeddings, image ops, re-ranking) without leaving the process.
+- **Custom kernels:** `dodo_gpu` gives each worker a `DeviceContext` and pooled device buffers, so a handler can run a Mojo kernel on request data (embeddings, image ops, re-ranking) without leaving the process.
 - **No CUDA C:** Mojo compiles kernels for NVIDIA (CUDA), AMD and Apple GPUs from the same source. Verified on the author's RTX 5070.
 - **Graceful CPU fallback:** with no accelerator present (`has_accelerator()` is false), AI routes still run on CPU or return a clear 503 with a reason. Startup never crashes.
 
@@ -161,7 +161,7 @@ A harness is everything around the model: assembling prompts, calling models, ru
 | **Tool templates** | A Mojo struct is a tool. Its JSON Schema is generated at compile time from fields and docstrings, and arguments are validated and decoded into the struct before your code runs, the same way typed request extractors work. Built-in templates: HTTP fetch, sandboxed shell (allowlist, timeout), files under a root directory, SQL (via Python interop at first), web search, call a sub-agent, ask a human for approval. `dodo add tool <name>` scaffolds one with a test. |
 | **Prompt templates** | `prompts/*.prompt` files with typed variables, conditionals, loops and includes. A missing or misspelled variable is a **compile error**. Untrusted content (user input, tool output, web pages) is wrapped in delimiters by default to reduce prompt injection. Sections can carry token budgets with a truncation policy. Templates render to each provider's message format, and every render records the template's version hash. |
 | **Agent loop** | `Agent(model, tools, prompt)` with `run` and `stream`. Hooks at each step (`before_model`, `after_model`, `before_tool`, `after_tool`, `on_error`) for guardrails, approvals and logging. Stop conditions for max turns, token or cost budget, and deadline. Parallel tool calls. Cancellation follows the HTTP request, so a dropped client stops the run. |
-| **Context and memory** | Conversation state, compaction and summarization strategies, scratch storage, and in-process retrieval (embedding kernels on `dodo.gpu` plus a vector index). |
+| **Context and memory** | Conversation state, compaction and summarization strategies, scratch storage, and in-process retrieval (embedding kernels on `dodo_gpu` plus a vector index). |
 | **Structured output** | Decode model output straight into Mojo structs, validated against the schema, with an automatic repair-and-retry when it fails. |
 | **Serving** | Expose any agent as an HTTP endpoint with SSE streaming, as an OpenAI-compatible `/v1/chat/completions` API, or as an MCP server. Sessions persist across requests. |
 | **MCP both ways** | An MCP client that turns any MCP server's tools into dodo tools, and an MCP server that publishes dodo tools to other agents. |
@@ -200,7 +200,7 @@ A harness is everything around the model: assembling prompts, calling models, ru
 - Flare's template engine. `dodo.json` keeps the reflection serde but not the upstream schema module, so tool schemas build on reflection.
 - Phase 0 must confirm that Mojo 1.2's compile-time reflection can list struct fields for schema generation.
 
-### 5.2 Computer vision (`dodo.vision`)
+### 5.2 Computer vision (`dodo_vision`)
 
 Images and video go from the request to a model and back inside one process. Frames stay in pooled buffers from decode to response, on the GPU when there is one.
 
@@ -210,13 +210,13 @@ Images and video go from the request to a model and back inside one process. Fra
 | **Decode** | JPEG: libjpeg-turbo on CPU, nvJPEG on NVIDIA GPUs. PNG: Wuffs (memory-safe, faster than libpng). WebP: libwebp. AVIF: libavif with dav1d. Video: hardware decoders first, so frames land in GPU memory: NVDEC on NVIDIA (through the MIT-licensed `nv-codec-headers`), VideoToolbox on macOS, VA-API on Intel and AMD. Software fallback with permissive licenses: dav1d (AV1), libvpx (VP9), OpenH264 (H.264). No FFmpeg. dodo's own MP4 and WebM demuxer, written in Mojo as a sans-I/O parser and fuzzed like the HTTP parser. All C libraries are wrapped like the existing `dodo/*/ffi/` libraries. |
 | **Tensors** | Decoded frames land in pooled CPU or device buffers as tensors. Decode, preprocessing and the model share them without copies. |
 | **Preprocessing** | Resize (nearest, linear, bicubic), pad and crop come from the MAX kernel library (`max/kernels/src/nn`), which runs on CPU and GPU. dodo writes what MAX lacks: YUV and BGR to RGB conversion, per-channel mean/std normalization (MAX's normalization kernels are layer and RMS norm), and one fused kernel that converts, resizes, letterboxes and normalizes a frame in a single pass over memory. |
-| **Models** | Detection, classification, segmentation, OCR, embeddings and vision-language models through MAX. Frames from concurrent requests share the `dodo.ai` batching queue. |
+| **Models** | Detection, classification, segmentation, OCR, embeddings and vision-language models through MAX. Frames from concurrent requests share the `dodo_ai` batching queue. |
 | **Postprocessing** | Non-maximum suppression and ROI align from the MAX kernel library. dodo writes box decoding (it depends on the model's output format) and mask run-length encoding. |
 | **Pipelines** | A `Pipeline` of stages (decode, preprocess, infer, postprocess). Each stage reports its time and device to `dodo.prof` (`dodo profile vision`). |
 | **Output** | JSON results (boxes, labels, scores, masks), annotated images, and per-frame results streamed over SSE or WebSocket. Each stream has a fixed-size frame queue; when a client falls behind, the oldest frames are dropped. |
 | **Agents** | Vision tools for `dodo.agent`: detect, OCR, and describe an image with a vision-language model. |
 | **Safety** | Decoders check limits before allocating: max pixels, max frame size, max frames per stream, and a guard against decompression bombs. Every decoder is fuzzed. A corrupt image returns a 4xx. |
-| **CPU fallback** | With no accelerator, vision routes run on CPU or return a clear 503 with a reason, like `dodo.ai`. |
+| **CPU fallback** | With no accelerator, vision routes run on CPU or return a clear 503 with a reason, like `dodo_ai`. |
 
 **To confirm in Phase 0:** which vision model formats MAX loads and runs today; the decoders' speed on our own images (the choices above follow published benchmarks); the fused preprocessing kernel against a chain of MAX kernels; and each decoder's license and packaging on the conda channels we use. H.264 and HEVC are patented: hardware decoders are licensed by their vendors, and OpenH264 is covered only through Cisco's prebuilt binary, so confirm before 1.0.
 
@@ -267,9 +267,9 @@ All profiling output is saved as files plus a JSON summary, so an agent can read
 | 0. Spikes | Settle the unknowns | Threads + epoll loop from Mojo 1.2; port `c/` FFI with per-target constants; measure compile/rebuild times; confirm `nsys` CLI inside WSL; compile-time struct reflection for tool schemas; Python interop: run a LangGraph graph (asyncio) inside a worker thread and pass it a Mojo function as a tool; run a vision model through MAX on a decoded image |
 | 1. Core server | Import the forked networking core as dodo's own (ADR-0003; imported 2026-10-27: cut, renamed, restyled), fix audit findings F1–F10, add the offload pool, then a profiling pass on the hot path | All kept tests and fuzzers pass under the dodo names; no upstream name in code outside `THIRD_PARTY_NOTICES.md`; audit findings fixed and tested; benchmarked on bare-metal plaintext and JSON tests against other Mojo frameworks and the fastest Rust and Go servers, with zero allocations per plaintext request |
 | 2. App + CLI + agents | Router, extractors, JSON, middleware, static files; `dodo new/dev/run/test/routes`; AGENTS.md; `dodo mcp` | The author builds a small real app with an AI agent using only the docs |
-| 3. AI + GPU + streaming | `dodo.ai`, `dodo.gpu`, SSE, WebSockets | Example: LLM chat endpoint plus a custom-kernel endpoint in one file, benchmarked against FastAPI + vLLM |
+| 3. AI + GPU + streaming | `dodo_ai`, `dodo_gpu`, SSE, WebSockets | Example: LLM chat endpoint plus a custom-kernel endpoint in one file, benchmarked against FastAPI + vLLM |
 | 3b. Harness kit | `dodo.agent`: model clients, tool and prompt templates, agent loop, MCP client and server, `dodo eval`, `dodo trace`, Python harness adapters | The author rebuilds one of their existing agents on dodo in a day, with evals passing in CI |
-| 3c. Vision | `dodo.vision`: decoders, GPU preprocessing and postprocessing kernels, pipelines, frame streams over WebSocket | Example: object detection on uploaded images and on a live WebSocket video stream in one file, benchmarked against FastAPI + PyTorch + OpenCV |
+| 3c. Vision | `dodo_vision`: decoders, GPU preprocessing and postprocessing kernels, pipelines, frame streams over WebSocket | Example: object detection on uploaded images and on a live WebSocket video stream in one file, benchmarked against FastAPI + PyTorch + OpenCV |
 | 4. Profiling | `dodo.prof`, `dodo profile cpu/gpu/vision/harness/mem`, `dodo bench` | One command produces a joint timeline of requests, CPU, GPU, vision stages and agent steps |
 | 5. Edge | Native TLS, HTTP/2 | Passes h2spec; TLS tested with testssl.sh |
 | v1 | Phases 1 to 3 plus model workers, then the performance pass, then a release on the modular-community channel | The Phase 2 and Phase 3 "done when" checks pass on all three platforms |
@@ -309,9 +309,11 @@ The first landscape search only found Lightbug and m0. A closer look at the modu
 | Package names | Mojo/conda package `dodo` (modular-community channel), CLI binary `dodo`, PyPI `dodo-mojo` (only if we ship a pip-installable CLI) | 2026-10-26 |
 | Networking core | **Hard fork of Flare v0.13.0**, renamed and owned by dodo ([ADR-0003](adr/0003-fork-flare-core.md)) | 2026-10-26 |
 | JSON | **Vendored `json` v0.4.2 as `dodo/json`**. `loads` parses with simdjson (C++, through our FFI wrapper, 1.5 to 2.2x faster than the pure-Mojo parser), which stays as the fallback. `Value`, the writer and reflection serde come along; the GPU, schema, query, patch and streaming parts do not. | 2026-10-29 |
-| v1 scope | **REST + AI**: Phases 1 to 3 (HTTP/1.1 and HTTP/2, TLS, outgoing calls, databases, CLI and agent tools, `dodo.ai`, `dodo.gpu`, SSE, WebSockets) plus model workers (ADR-0005). Phases 3b to 5 come after v1. | 2026-12-02 |
+| v1 scope | **REST + AI**: Phases 1 to 3 (HTTP/1.1 and HTTP/2, TLS, outgoing calls, databases, CLI and agent tools, `dodo_ai`, `dodo_gpu`, SSE, WebSockets) plus model workers (ADR-0005). Phases 3b to 5 come after v1. | 2026-12-02 |
 | Platforms | v1 supports and tests **Linux x86-64, Linux aarch64 and macOS arm64**. GPU code is tested on the RTX 5070 (WSL). | 2026-12-02 |
-| Model runtime | **Native Mojo only**: `dodo.ai` runs models through MAX APIs callable from Mojo, never Python on the request path ([ADR-0012](adr/0012-native-mojo-model-runtime.md)) | 2026-12-02 |
+| Model runtime | **Native Mojo only**: `dodo_ai` runs models through MAX APIs callable from Mojo, never Python on the request path ([ADR-0012](adr/0012-native-mojo-model-runtime.md)) | 2026-12-02 |
+| Model loading | **MAX's C API and MEF files**: a graph is exported once with MAX's Python API (pixi env `ai-export`); apps load the MEF and the Hugging Face weights from Mojo (env `ai`, `max-core` only) ([ADR-0012](adr/0012-native-mojo-model-runtime.md)) | 2026-12-03 |
+| AI packaging | Top-level `dodo_ai`, `dodo_gpu`, `dodo_vision` in one conda package `dodo-ai` that depends on `dodo` and `max-core` ([ADR-0012](adr/0012-native-mojo-model-runtime.md)) | 2026-12-03 |
 | Performance pass | Runs **last, before the v1 release**, over everything v1 holds | 2026-12-02 |
 
 ### Still open
